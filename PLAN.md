@@ -1,6 +1,18 @@
 # Tokenhog relay: protocol plan
 
-Status: draft for discussion. Nothing here is built yet.
+Status: decisions made (see below). Nothing here is built yet.
+
+## Decisions
+
+1. **Hosting:** Cloudflare Workers + Durable Objects on the free plan, at `relay.tokenhog.dev`
+   (a Workers custom domain; the `tokenhog.dev` zone is on Cloudflare).
+2. **The relay is the main way to send.** Direct connections to the hub stay as the fallback, and
+   for pairing on the same network.
+3. **Personal use only for now.** No team features.
+4. **No full history over the relay:** a new machine sends at most its last 3 days. Older history
+   stays on that machine.
+5. **Address:** `https://relay.tokenhog.dev`. Machines learn it from sealed hub messages, so it can
+   change later without breaking anything.
 
 ## Goal
 
@@ -12,8 +24,9 @@ held there until the hub collects it. The relay is trusted with availability onl
 - **What it can do:** see sizes, timing and IP addresses, and refuse, delay or drop messages.
   Tokenhog notices a dropped batch, because no receipt comes back, and sends it again.
 
-Machines on the same network keep talking to the hub directly, as now. The relay is used only when a
-direct attempt fails, or for a machine set up to always use it, such as a cloud sandbox.
+The relay is the main path. Direct connections to the hub stay as the fallback: for example when
+the relay refuses (its free daily limits are shared by every user and reset at 00:00 UTC), or is
+unreachable.
 
 ## Non-goals
 
@@ -99,10 +112,12 @@ The Worker routes each request to the mailbox's Durable Object, `box`. Keys go i
 **How the hub collects:** it opens the WebSocket on start and on wake. It collects whenever told to,
 and once on connect. If the socket can't stay open, it falls back to polling every 15 minutes.
 
-**First sync over the relay:** a new machine sends its history in 1 MB batches. It sends the next
-one only after the relay accepts the previous one. When the relay is full, it stops until receipts
-arrive. Alternatively, it sends only the last 30 days by relay and leaves older history for a
-direct connection. Open question 4.
+**First sync over the relay:** a new machine sends at most its last 3 days, in batches of at most
+1 MB. It sends the next one only after the relay accepts the previous one. Older history stays on
+that machine.
+
+**How often machines send:** every 5 minutes while there's something new, plus once at the end of a
+session. Not continuously, because each send uses part of the shared free daily limits.
 
 ## Internet pairing
 
@@ -127,10 +142,10 @@ The way magic-wormhole does it:
 ## How Tokenhog chooses where to send
 
 For each batch:
-1. **Direct first,** to the hub's addresses, as today.
-2. **The relay if direct fails** and the machine has one configured.
+1. **The relay first.**
+2. **Direct if the relay refuses or is unreachable,** to the hub's addresses, as today.
 3. **Neither works:** keep the data locally. The watermark doesn't move, so nothing is lost.
-4. **A machine set to `relay: always`** (sandboxes) skips step 1.
+   Try again later.
 
 The hub runs both: its direct HTTP server, and a relay client while a box exists.
 
@@ -150,8 +165,10 @@ before the sandbox stops.
   day, 5 GB stored.
 - **Each user needs:** with the WebSocket design, a few hundred requests and writes a day for one
   hub and two machines.
-- **So:** one person's own relay is free. A shared relay fits a few hundred active users.
-- **Beyond that:** the Workers Paid plan, $5 a month, covers about a thousand.
+- **So:** one person's own relay is free. The shared relay at `relay.tokenhog.dev` fits a few
+  hundred active users.
+- **Beyond that:** the Workers Paid plan, $5 a month, covers about a thousand. Until then, when a
+  daily limit runs out, machines fall back to direct connections or keep their data locally.
 - **To confirm:** the per-object storage limit on Free (the docs say both 1 GB and 10 GB) and the
   Durable Object CPU limit on Free.
 
@@ -171,17 +188,11 @@ before the sandbox stops.
    - the shipper falls back to it.
 4. **Internet pairing** with nameplates, in the CLI, the app and the join skill.
 5. **Sandboxes:** `relay: always`, the SessionEnd flush, and documentation.
-6. **Threat model and self-hosting guide** in both READMEs.
+6. **Threat model and self-hosting guide** in both READMEs. Update Tokenhog's privacy section:
+   sealed data now passes through the relay.
 
-## Open questions
+## Still open
 
-1. **Hosting:** Cloudflare Worker (recommended), or a small Rust server for a VPS?
-2. **Official relay:** run one and use it automatically when direct fails, or opt-in only? The
-   recommendation is a default relay, used only after direct fails, with a setting to turn it off or
-   replace it.
-3. **Teams:** keep the box per hub (personal) for now, or design now for many members reporting to
-   one team hub? The box model already allows 32 machines. A team would mainly need higher caps and
-   member management.
-4. **First sync:** full history in chunks, or only the last 30 days by relay?
-5. **Name and domain:** `*.workers.dev` is enough to start. A domain can come later without
-   breaking anything, if machines learn relay URLs from sealed hub messages.
+- **Per-object storage on the free plan:** the docs say both 1 GB and 10 GB. Either is far above our
+  caps, but check it.
+- **Durable Object CPU limit on the free plan:** check it with a load test before launch.
