@@ -95,7 +95,9 @@ This section is the contract between the relay and Tokenhog.
   (64 bits), and a key 64 (256 bits).
 - A key hash is `sha256(utf8(key_hex))` as lowercase hex. The relay stores only hashes.
 - The key goes in `Authorization: Bearer <key_hex>`. The read key `R` belongs to the hub; the send
-  key `S` belongs to one machine and comes with `X-Machine: <machine_id>`.
+  key `S` belongs to one machine and comes with `X-Machine: <machine_id>`. A missing or malformed
+  key, or a missing `X-Machine`, is `401`; a malformed `X-Machine` is `400`.
+- `GET /v1` answers `{"relay": "tokenhog", "v": 1}`, for checking a relay URL.
 - Sealed data travels as standard base64 inside JSON. The relay never looks inside it.
 - Errors are `{"error": "<code>"}` with the HTTP status:
 
@@ -108,7 +110,8 @@ This section is the contract between the relay and Tokenhog.
   | 429 | `rate_limited` | |
   | 507 | `full` | The machine or box is at its cap: keep the data, try later |
 
-  Anything else, including Cloudflare's own errors, means "try again later".
+  Anything else, including `500 {"error": "internal"}` and Cloudflare's own errors, means "try
+  again later".
 
 ### Mailbox (one Durable Object per box)
 
@@ -128,10 +131,12 @@ This section is the contract between the relay and Tokenhog.
 **Limits, checked inside the Durable Object so they hold exactly:**
 - Per machine: 2 MiB of queued items and 200 items. Over that, `507`.
 - Per box: 32 machines and 16 MiB in total.
-- Receipts: at most 16 KiB each. A machine keeps its newest 64.
+- Receipts: at most 16 KiB each. A machine keeps its newest 64. They don't count toward the box's
+  16 MiB, since only the hub writes them. A receipt for a machine that isn't registered is dropped.
 - Expiry: items and receipts older than 7 days are deleted by an alarm.
 - Abandoned boxes: a box whose hub hasn't called for 90 days deletes itself.
-- Every call from the hub updates "hub last seen".
+- Every call from the hub updates "hub last seen" (written at most once an hour).
+- At most 4 WebSockets per box; a new one closes the oldest.
 - The Worker rejects malformed IDs, a missing key and oversized bodies before it wakes a mailbox.
 
 ### Nameplates, for pairing across the internet
@@ -149,7 +154,10 @@ guess per attempt, like anyone else; this is how magic-wormhole does it.
 | `GET /v1/nameplate/{n}/{side}?after={i}` | as above | → 200 `{"msgs": [{"i", "data"}]}`. The messages the **other** side posted after `i` |
 | `DELETE /v1/nameplate/{n}` | R of the owning box | → 204 |
 
-- At most 2 messages from the joiner side and 2 from the hub side. Then it's spent.
+- At most 2 messages from the joiner side and 2 from the hub side. Then it's spent: a third
+  message from a side gets `404`, as does an expired or deleted nameplate.
+- A box holds at most 2 live nameplates; creating a third deletes the oldest.
+- The joiner side needs no key, so its messages are limited to 20 an hour per IP address.
 - **The exchange:**
   1. The joiner sends `{"t": "pake", "msg"}`.
   2. The hub answers `{"t": "pake", "msg"}`.
@@ -214,7 +222,8 @@ include hooks, which run commands, this channel must never carry settings themse
 ## Abuse and cost
 
 **Abuse controls:**
-- Creating boxes is limited per IP address (Cloudflare rate limiting).
+- Creating boxes and joiner messages are limited per IP address, by a small Durable Object per
+  hashed address (Cloudflare's rate limiting binding only counts per 10 or 60 seconds).
 - Size caps above.
 - The Worker rejects oversized bodies and malformed IDs before waking a mailbox.
 - Nothing is logged beyond Cloudflare's defaults.
