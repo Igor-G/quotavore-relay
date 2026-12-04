@@ -1,0 +1,218 @@
+// The Worker in front of the mailboxes. It checks every request's shape, key format and size
+// before it wakes a Durable Object, so malformed or oversized requests cost almost nothing.
+
+import { Box } from "./box";
+import { Limiter } from "./limiter";
+import { Nameplates, type Side } from "./nameplates";
+import {
+  KiB,
+  LIMITS,
+  b64len,
+  b64max,
+  bearer,
+  count,
+  err,
+  isBox,
+  isKey,
+  isMachine,
+  json,
+  nameplate,
+  randomHex,
+  readJson,
+  respond,
+  sha256hex,
+  type Out,
+} from "./util";
+
+export { Box, Limiter, Nameplates };
+
+declare global {
+  namespace Cloudflare {
+    interface Env {
+      BOX: DurableObjectNamespace<Box>;
+      NAMEPLATES: DurableObjectNamespace<Nameplates>;
+      LIMITER: DurableObjectNamespace<Limiter>;
+    }
+    interface GlobalProps {
+      mainModule: typeof import("./index");
+    }
+  }
+}
+type Env = Cloudflare.Env;
+
+/** Largest bodies, as JSON text. */
+const BODY = {
+  small: KiB,
+  item: b64max(LIMITS.itemBytes) + 256,
+  done: (LIMITS.boxMachines + 1) * (b64max(LIMITS.receiptBytes) + 32) + 256,
+  nameplate: b64max(LIMITS.nameplateBytes) + 256,
+};
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    try {
+      return await route(req, env);
+    } catch {
+      return json({ error: "internal" }, 500);
+    }
+  },
+} satisfies ExportedHandler<Env>;
+
+async function route(req: Request, env: Env): Promise<Response> {
+  const url = new URL(req.url);
+  const p = url.pathname.split("/").slice(1);
+  const m = req.method;
+
+  if (url.pathname === "/" && m === "GET") {
+    return new Response("Tokenhog relay. https://github.com/Igor-G/tokenhog-relay\n", {
+      headers: { "content-type": "text/plain" },
+    });
+  }
+  if (p[0] !== "v1") return err(404);
+  if (p.length === 1 && m === "GET") return json({ relay: "tokenhog", v: 1 });
+
+  if (p[1] === "box") {
+    if (p.length === 2 && m === "POST") return createBox(req, env);
+    if (p.length < 3) return err(404);
+    if (!isBox(p[2])) return err(400);
+    const box = p[2];
+    const rest = p.slice(3).join("/");
+    const stub = () => env.BOX.get(env.BOX.idFromName(box));
+
+    // calls with the hub's read key
+    const hubCall: Record<string, true> = { "DELETE ": true, "GET in": true, "POST done": true, "GET ws": true, "POST nameplate": true };
+    if (hubCall[`${m} ${rest}`] || (p[3] === "machines" && p.length === 5 && (m === "PUT" || m === "DELETE"))) {
+      const key = bearer(req);
+      if (!key) return err(401);
+      const rh = await sha256hex(key);
+      switch (`${m} ${rest}`) {
+        case "DELETE ":
+          return respond(await stub().destroy(rh));
+        case "GET in": {
+          const after = count(url.searchParams.get("after") ?? "0");
+          if (after === null) return err(400);
+          return respond(await stub().read(rh, after));
+        }
+        case "POST done":
+          return done(req, rh, stub);
+        case "GET ws": {
+          if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return err(400);
+          const headers = new Headers(req.headers);
+          headers.set("x-read-hash", rh);
+          headers.delete("authorization");
+          return stub().fetch(new Request(req.url, { method: "GET", headers }));
+        }
+        case "POST nameplate": {
+          const ok: Out = await stub().hub(rh);
+          if (ok.s !== 204) return respond(ok);
+          const np = env.NAMEPLATES.get(env.NAMEPLATES.idFromName("all"));
+          return respond(await np.create(box, rh));
+        }
+      }
+      // machines/{id}
+      if (!isMachine(p[4])) return err(400);
+      if (m === "DELETE") return respond(await stub().deleteMachine(rh, p[4]));
+      const body = await readJson(req, BODY.small);
+      if ("s" in body) return err(body.s);
+      if (!isKey(body.v.send_hash)) return err(400);
+      return respond(await stub().putMachine(rh, p[4], body.v.send_hash));
+    }
+
+    // calls with a machine's send key
+    const sendCall = `${m} ${rest}`;
+    if (sendCall === "POST in" || sendCall === "GET receipts" || sendCall === "POST receipts/ack") {
+      const key = bearer(req);
+      const machine = req.headers.get("x-machine");
+      if (!key || machine === null) return err(401);
+      if (!isMachine(machine)) return err(400);
+      const sh = await sha256hex(key);
+      if (sendCall === "GET receipts") return respond(await stub().receipts(machine, sh));
+      if (sendCall === "POST receipts/ack") {
+        const body = await readJson(req, BODY.small);
+        if ("s" in body) return err(body.s);
+        const upto = count(body.v.upto);
+        if (upto === null) return err(400);
+        return respond(await stub().ack(machine, sh, upto));
+      }
+      const body = await readJson(req, BODY.item);
+      if ("s" in body) return err(body.s);
+      const size = b64len(body.v.data);
+      if (size === null) return err(400);
+      if (size > LIMITS.itemBytes) return err(413);
+      return respond(await stub().send(machine, sh, body.v.data as string, size));
+    }
+    return err(404);
+  }
+
+  if (p[1] === "nameplate" && p.length >= 3) {
+    const n = nameplate(p[2]);
+    if (n === null) return err(400);
+    const np = env.NAMEPLATES.get(env.NAMEPLATES.idFromName("all"));
+    if (p.length === 3 && m === "DELETE") {
+      const key = bearer(req);
+      if (!key) return err(401);
+      return respond(await np.remove(n, await sha256hex(key)));
+    }
+    if (p.length !== 4 || (p[3] !== "hub" && p[3] !== "joiner") || (m !== "GET" && m !== "POST")) return err(404);
+    const side = p[3] as Side;
+    let rh: string | null = null;
+    if (side === "hub") {
+      const key = bearer(req);
+      if (!key) return err(401);
+      rh = await sha256hex(key);
+    }
+    if (m === "GET") {
+      const after = count(url.searchParams.get("after") ?? "0");
+      if (after === null) return err(400);
+      return respond(await np.read(n, side, rh, after));
+    }
+    const body = await readJson(req, BODY.nameplate);
+    if ("s" in body) return err(body.s);
+    const size = b64len(body.v.data);
+    if (size === null) return err(400);
+    if (size > LIMITS.nameplateBytes) return err(413);
+    // a joiner needs no key, so its attempts are limited per address instead
+    if (side === "joiner" && !(await limit(req, env, "join", LIMITS.joinsPerHour))) return err(429);
+    return respond(await np.post(n, side, rh, body.v.data as string));
+  }
+
+  return err(404);
+}
+
+async function createBox(req: Request, env: Env): Promise<Response> {
+  const body = await readJson(req, BODY.small);
+  if ("s" in body) return err(body.s);
+  if (!isKey(body.v.read_hash)) return err(400);
+  if (!(await limit(req, env, "box", LIMITS.boxesPerHour))) return err(429);
+  for (let tries = 0; tries < 3; tries++) {
+    const box = randomHex(16);
+    if (await env.BOX.get(env.BOX.idFromName(box)).init(body.v.read_hash)) return json({ box }, 201);
+  }
+  return json({ error: "internal" }, 500);
+}
+
+async function done(req: Request, rh: string, stub: () => DurableObjectStub<Box>): Promise<Response> {
+  const body = await readJson(req, BODY.done);
+  if ("s" in body) return err(body.s);
+  const upto = count(body.v.upto);
+  const r = body.v.receipts ?? {};
+  if (upto === null || typeof r !== "object" || r === null || Array.isArray(r)) return err(400);
+  const receipts: Record<string, string> = {};
+  const entries = Object.entries(r);
+  if (entries.length > LIMITS.boxMachines) return err(400);
+  for (const [machine, data] of entries) {
+    if (!isMachine(machine)) return err(400);
+    const size = b64len(data);
+    if (size === null) return err(400);
+    if (size > LIMITS.receiptBytes) return err(413);
+    receipts[machine] = data as string;
+  }
+  return respond(await stub().done(rh, upto, receipts));
+}
+
+/** One use of a per-address allowance. The address is hashed before it names anything. */
+async function limit(req: Request, env: Env, what: string, perHour: number): Promise<boolean> {
+  const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
+  const id = env.LIMITER.idFromName(await sha256hex(`${what}:${ip}`));
+  return env.LIMITER.get(id).hit(perHour, LIMITS.hourMs);
+}

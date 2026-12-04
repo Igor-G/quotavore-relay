@@ -1,0 +1,26 @@
+name = "tokenhog-relay"
+main = "src/index.ts"
+compatibility_date = "2026-11-20"
+workers_dev = true
+
+# The official relay. To run your own, change or remove this line (see README).
+routes = [{ pattern = "relay.tokenhog.dev", custom_domain = true }]
+
+[observability]
+enabled = false
+
+[[durable_objects.bindings]]
+name = "BOX"
+class_name = "Box"
+
+[[durable_objects.bindings]]
+name = "NAMEPLATES"
+class_name = "Nameplates"
+
+[[durable_objects.bindings]]
+name = "LIMITER"
+class_name = "Limiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Box", "Nameplates", "Limiter"]
