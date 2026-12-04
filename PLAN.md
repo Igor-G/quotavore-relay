@@ -86,58 +86,100 @@ Three changes in Tokenhog:
    - The hub's receipt (`aad("ingest-ok", machine_id)`, sealed) lists the `batch` IDs it imported.
    - Only then does the machine move `ship_state` forward. Anything unconfirmed is sent again.
 
-## Relay API
+## Relay API (v1)
 
-The Worker routes each request to the mailbox's Durable Object, `box`. Keys go in
-`Authorization: Bearer <hex>`. Bodies are raw bytes. Every response is small JSON, except where noted.
+This section is the contract between the relay and Tokenhog.
 
-| Call | Key | What it does |
+**Conventions**
+- IDs and keys are lowercase hex. A `box` is 32 hex characters (128 bits), a `machine_id` 16
+  (64 bits), and a key 64 (256 bits).
+- A key hash is `sha256(utf8(key_hex))` as lowercase hex. The relay stores only hashes.
+- The key goes in `Authorization: Bearer <key_hex>`. The read key `R` belongs to the hub; the send
+  key `S` belongs to one machine and comes with `X-Machine: <machine_id>`.
+- Sealed data travels as standard base64 inside JSON. The relay never looks inside it.
+- Errors are `{"error": "<code>"}` with the HTTP status:
+
+  | Status | Code | Meaning |
+  |---|---|---|
+  | 400 | `bad_request` | Malformed |
+  | 401 | `unauthorized` | Missing or wrong key |
+  | 404 | `not_found` | |
+  | 413 | `too_large` | |
+  | 429 | `rate_limited` | |
+  | 507 | `full` | The machine or box is at its cap: keep the data, try later |
+
+  Anything else, including Cloudflare's own errors, means "try again later".
+
+### Mailbox (one Durable Object per box)
+
+| Call | Key | Body → response |
 |---|---|---|
-| `POST /v1/box` | none (rate-limited per IP) | Body `{read_hash}`. Creates a box and returns `{box}` |
-| `PUT /v1/box/{box}/m/{machine_id}` | R | Body `{send_hash}`. Registers a machine. `DELETE` revokes it |
-| `POST /v1/box/{box}/in` | S_m + header `X-Machine` | Body: one sealed batch (≤ 1 MB). 201 stored, 507 full (keep it locally, try later), 403 unknown. The response carries any receipts waiting for this machine |
-| `POST /v1/box/{box}/ack-out` | S_m | Body `{upto}`. Deletes this machine's receipts up to `upto` |
-| `GET /v1/box/{box}/ws` | R | WebSocket the hub holds open while awake. The relay sends `{"n": count}` when something arrives. It hibernates while idle, which costs nothing |
-| `GET /v1/box/{box}/in?after=…` | R | Next waiting batches, at most 4 MB per call, as `[{machine_id, seq, bytes}]` |
-| `POST /v1/box/{box}/done` | R | Body `{upto: {machine_id: seq}, receipts: {machine_id: sealed}}`. Deletes collected batches and queues each machine's sealed receipt, in one transaction |
+| `POST /v1/box` | none, limited per IP (10 an hour) | `{"read_hash"}` → 201 `{"box"}` |
+| `DELETE /v1/box/{box}` | R | → 204. Deletes everything |
+| `PUT /v1/box/{box}/machines/{machine_id}` | R | `{"send_hash"}` → 204. Registers a machine, or changes its key |
+| `DELETE /v1/box/{box}/machines/{machine_id}` | R | → 204. Revokes it and drops its queued items and receipts |
+| `POST /v1/box/{box}/in` | S | `{"data"}` (sealed batch, ≤ 1 MiB decoded) → 201 `{"seq", "receipts": [{"seq", "data"}]}`. `seq` is the box's own counter |
+| `GET /v1/box/{box}/receipts` | S | → 200 `{"receipts": [{"seq", "data"}]}`. For a machine with nothing to send |
+| `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipts with `seq ≤ upto` |
+| `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 4 MiB per response |
+| `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and queues the receipts, in one transaction |
+| `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>}` on connect and whenever an item arrives. It answers the text `ping` with `pong`. It hibernates while idle |
 
-**Limits, all checked in the Durable Object, so they hold exactly even with many machines at once:**
-- **Per machine:** 2 MB stored, 200 items, and 1 MB per batch.
-- **Per box:** 32 machines, 16 MB total.
-- **Expiry:** after 7 days, set with an alarm.
-- **Abandoned boxes:** a box whose hub hasn't connected for 90 days is deleted.
-- **Ephemeral sandboxes:** a machine flagged as one at registration may go 256 KB over its cap with
-  a final batch, once a day, so a sandbox's last session isn't lost while the hub sleeps.
+**Limits, checked inside the Durable Object so they hold exactly:**
+- Per machine: 2 MiB of queued items and 200 items. Over that, `507`.
+- Per box: 32 machines and 16 MiB in total.
+- Receipts: at most 16 KiB each. A machine keeps its newest 64.
+- Expiry: items and receipts older than 7 days are deleted by an alarm.
+- Abandoned boxes: a box whose hub hasn't called for 90 days deletes itself.
+- Every call from the hub updates "hub last seen".
+- The Worker rejects malformed IDs, a missing key and oversized bodies before it wakes a mailbox.
 
-**How the hub collects:** it opens the WebSocket on start and on wake. It collects whenever told to,
-and once on connect. If the socket can't stay open, it falls back to polling every 15 minutes.
+### Nameplates, for pairing across the internet
 
-**First sync over the relay:** a new machine sends at most its last 3 days, in batches of at most
-1 MB. It sends the next one only after the relay accepts the previous one. Older history stays on
-that machine.
+A nameplate is a small number that lets two machines meet, a decimal from 1 to 9999. It lives
+10 minutes and carries one pairing attempt. The code the user types is the nameplate plus today's
+short code, for example `42-K7QM-4TZP`. Only `42` reaches the relay. The rest is the SPAKE2
+password, so the relay sees only random-looking bytes. A relay that sits in the middle gets one
+guess per attempt, like anyone else; this is how magic-wormhole does it.
+
+| Call | Key | Body → response |
+|---|---|---|
+| `POST /v1/box/{box}/nameplate` | R | → 201 `{"nameplate"}`. The relay remembers which box owns it |
+| `POST /v1/nameplate/{n}/{side}` | `side=hub`: R of the owning box; `side=joiner`: none | `{"data"}` (≤ 4 KiB decoded) → 201 `{"i"}` |
+| `GET /v1/nameplate/{n}/{side}?after={i}` | as above | → 200 `{"msgs": [{"i", "data"}]}`. The messages the **other** side posted after `i` |
+| `DELETE /v1/nameplate/{n}` | R of the owning box | → 204 |
+
+- At most 2 messages from the joiner side and 2 from the hub side. Then it's spent.
+- **The exchange:**
+  1. The joiner sends `{"t": "pake", "msg"}`.
+  2. The hub answers `{"t": "pake", "msg"}`.
+  3. The joiner sends `{"t": "hello", "sealed"}`, sealed with the key agreed through SPAKE2, AAD
+     `pair:<nameplate>`.
+  4. The hub answers `{"t": "reply", "sealed"}`, or `{"t": "fail"}`.
+
+  Each message is JSON, sent base64-encoded as the nameplate message's `data`.
+- **The relay URL for joining** is the official relay unless the joiner gives `--relay URL`. A
+  self-hosted hub shows its relay in the join line.
+
+### What Tokenhog puts inside the sealed data
+
+- **Batches:** a machine → hub batch is sealed with `machine_key`, AAD `tokenhog-v1:ingest:<machine_id>`.
+  The plaintext is the existing envelope `{"ts", "body"}` with `body.batch` added, compressed with
+  zstd. A plaintext that starts with `{` is uncompressed JSON. Anything else is a zstd frame.
+- **Receipts:** a hub → machine receipt is sealed with `machine_key`, AAD
+  `tokenhog-v1:ingest-ok:<machine_id>`. It carries `{"batches": [...], "urls": [...], "relay": {...}}`.
+- **Freshness:** a relayed batch is accepted at any age. The hub ignores a `batch` that isn't higher
+  than the last one it imported from that machine.
+
+**How the hub collects:** it holds the WebSocket open while awake. It collects on connect and when
+told to. If the socket can't stay open, it polls every 15 minutes.
+
+**First sync over the relay:** a new machine sends only rows from its last 3 days, in batches of at
+most 1 MiB, one batch waiting at a time while the relay is full. Older history stays on that
+machine.
 
 **How often machines send:** every 5 minutes while there's something new, plus once at the end of a
-session. Not continuously, because each send uses part of the shared free daily limits.
-
-## Internet pairing
-
-Today's short code (`K7QM-4TZP`, 40 bits, SPAKE2) is found with a broadcast on the local network.
-Over the relay, the code needs a meeting place, but the relay must not be able to work out the code.
-The way magic-wormhole does it:
-- **The relay assigns a short number (the "nameplate").** The hub asks for one. The code becomes
-  `42-K7QM-4TZP`. Only `42` goes to the relay.
-- **The 8-character part is the SPAKE2 password.** It never leaves the two machines. The relay
-  forwards the SPAKE2 messages and then the sealed hello and reply. It sees only random-looking
-  bytes. A relay that sits in the middle gets one guess per attempt, the same as anyone else.
-- **Calls:**
-  - `POST /v1/nameplate` (hub, R) returns `{nameplate}`.
-  - `POST /v1/nameplate/{n}/msg` and `GET /v1/nameplate/{n}/msg` (both sides): a small exchange,
-    at most 4 messages each way.
-- **Limits:** a nameplate lasts 10 minutes, allows at most 3 joiner attempts and is used once. On
-  top of that, the hub cancels the code after 3 failed hellos, as now.
-- **The sealed pairing reply** carries the relay URL and `box`, so a machine that joins this way
-  starts out knowing its relay. The relay URL passes the same check as hub addresses (`clean_urls`),
-  but must be `https`.
+session.
 
 ## How Tokenhog chooses where to send
 
@@ -151,6 +193,23 @@ The hub runs both: its direct HTTP server, and a relay client while a box exists
 
 **Sandboxes:** an optional SessionEnd hook (`tokenhog flush --relay`) sends what that session used
 before the sandbox stops.
+
+## Later: applying recommendations on other machines
+
+Today a recommendation is applied on the machine where you click Apply. A hub sees every machine's
+recommendations but can't apply them elsewhere. The relay's receipts give the hub a sealed channel
+back to each machine, so the hub could ask a machine to apply one. Because Claude Code settings can
+include hooks, which run commands, this channel must never carry settings themselves:
+
+- **Off by default.** It's turned on separately on each machine ("let my main machine apply
+  recommendations here").
+- **Only Tokenhog's own recommendation IDs travel.** The machine rebuilds the change from its own
+  rules and its own data. The hub never sends file paths, values or commands. If the machine doesn't
+  find that recommendation in its own data, it refuses.
+- **Recorded and undoable on that machine,** with a note saying which hub asked. Undo stays local.
+- **Sessions with no Tokenhog inside** (Claude Code on the web, short-lived sandboxes) are out of
+  reach. For those, a recommendation can offer to write the project's committed
+  `.claude/settings.json` instead, which travels with the repository.
 
 ## Abuse and cost
 
