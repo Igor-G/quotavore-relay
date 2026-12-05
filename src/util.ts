@@ -3,7 +3,7 @@
 
 export const KiB = 1024;
 export const MiB = 1024 * KiB;
-const MINUTE = 60_000;
+export const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
 
@@ -36,6 +36,14 @@ export const LIMITS = {
   /** per IP address, per hour */
   boxesPerHour: 10,
   joinsPerHour: 20,
+  /** a machine joining with an invite: one sealed request, the hub's sealed reply */
+  enrollBytes: 4 * KiB,
+  enrollReplyBytes: 16 * KiB,
+  /** requests waiting for the hub per box, all requests kept per box (so, per hour), and how long a
+   * request and its reply are kept */
+  enrollPending: 8,
+  enrollKept: 16,
+  enrollMs: HOUR,
   hourMs: HOUR,
 } as const;
 
@@ -46,6 +54,7 @@ const CODES: Record<number, string> = {
   400: "bad_request",
   401: "unauthorized",
   404: "not_found",
+  409: "conflict",
   413: "too_large",
   429: "rate_limited",
   507: "full",
@@ -74,6 +83,8 @@ export const isHex = (s: unknown, n: number): s is string =>
 export const isBox = (s: unknown): s is string => isHex(s, 32);
 export const isMachine = (s: unknown): s is string => isHex(s, 16);
 export const isKey = (s: unknown): s is string => isHex(s, 64);
+/** A machine's enrollment request ID: 128 random bits. */
+export const isRequest = (s: unknown): s is string => isHex(s, 32);
 
 /** A non-negative safe integer, from a number or a decimal string. */
 export function count(v: unknown): number | null {

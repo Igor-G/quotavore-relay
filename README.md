@@ -32,6 +32,9 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 - **Pairing across the internet** uses a short code like `42-K7QM-4TZP`. Only `42`, the nameplate,
   reaches the relay. The rest is a SPAKE2 password: the relay sees random-looking bytes and, like
   anyone else, gets one guess per attempt.
+- **Invites** let a machine join by itself. The relay keeps the hash of the invite's key, so only
+  invite holders can leave a request. The request is sealed to the hub's public key and the answer
+  to the machine's one-time key: the relay can read neither, and can't pose as the hub.
 - **Retention.** Items and receipts are deleted when the hub collects them, and after 7 days at the
   latest. A box whose hub hasn't called for 90 days deletes itself. The Worker writes no logs of its
   own.
@@ -46,6 +49,7 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 | Receipts | 16 KiB each, a machine's newest 64 |
 | New boxes | 10 an hour per IP address |
 | Pairing | a nameplate lives 10 minutes; each side posts at most twice; a box holds 2 at a time; 20 joiner messages an hour per IP address |
+| Invites | 4 KiB a request; per box 8 waiting and 16 kept, each kept an hour. Only invite holders can leave one |
 
 The full API is in [PLAN.md](PLAN.md#relay-api-v1), the contract Tokenhog is built against.
 

@@ -1,9 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
-import { DAY, LIMITS, err, same, type Out } from "./util";
+import { DAY, LIMITS, MINUTE, err, same, type Out } from "./util";
 
 type Machine = { id: string; send_hash: string; q_bytes: number; q_items: number };
 type Receipt = { seq: number; data: string };
 type Item = { seq: number; machine: string; data: string };
+type Enroll = { id: string; data: string; reply: string | null; ts: number };
+
+/** Added after the first boxes were made: created on first use in those. */
+const ENROLL_TABLE =
+  "CREATE TABLE IF NOT EXISTS enrolls (id TEXT PRIMARY KEY, data TEXT NOT NULL, reply TEXT, ts INTEGER NOT NULL)";
 
 const SCHEMA = [
   "CREATE TABLE meta (k TEXT PRIMARY KEY, v)",
@@ -14,6 +19,7 @@ const SCHEMA = [
   "CREATE TABLE receipts (seq INTEGER PRIMARY KEY, machine TEXT NOT NULL, data TEXT NOT NULL, ts INTEGER NOT NULL)",
   "CREATE INDEX receipts_machine ON receipts (machine, seq)",
   "CREATE INDEX receipts_ts ON receipts (ts)",
+  ENROLL_TABLE,
 ];
 
 /**
@@ -67,6 +73,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
   async putMachine(readHash: string, id: string, sendHash: string): Promise<Out> {
     const bad = this.hubAuth(readHash);
     if (bad) return { s: bad };
+    if (this.roleTaken(sendHash, "send", id)) return { s: 409 };
     const known = this.sql.exec("SELECT 1 FROM machines WHERE id = ?", id).toArray().length > 0;
     if (known) {
       this.sql.exec("UPDATE machines SET send_hash = ? WHERE id = ?", sendHash, id);
@@ -159,7 +166,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ k: open.length ? order(open[open.length - 1]) + 1 : 1 });
-    server.send(JSON.stringify({ n: this.waiting() }));
+    server.send(JSON.stringify({ n: this.waiting(), e: this.enrollWaiting() }));
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -215,6 +222,84 @@ export class Box extends DurableObject<Cloudflare.Env> {
     return { s: 204 };
   }
 
+  // ---- invites: machines joining without a code ----
+  //
+  // The hub sets an enroll hash (of a key derived from its invite). A machine holding the invite
+  // leaves one sealed request under a random ID; the hub reads the requests, and answers each one
+  // under its ID. The relay can open neither: the request is sealed to the hub's public key.
+
+  /** Sets (or with null, removes) the invite's key hash. Removing it also drops waiting requests. */
+  async setEnroll(readHash: string, enrollHash: string | null): Promise<Out> {
+    const bad = this.hubAuth(readHash);
+    if (bad) return { s: bad };
+    // one key, one role: an invite key that is also the read key or a machine's send key would
+    // give every invite holder that role too
+    if (enrollHash !== null && this.roleTaken(enrollHash, "enroll")) return { s: 409 };
+    this.enrollTable();
+    this.ctx.storage.transactionSync(() => {
+      const old = this.get("enroll");
+      // a new invite (or none): requests made with the old one go too
+      if (enrollHash === null || old === undefined || !same(enrollHash, String(old))) this.sql.exec("DELETE FROM enrolls");
+      if (enrollHash === null) this.sql.exec("DELETE FROM meta WHERE k = 'enroll'");
+      else this.set("enroll", enrollHash);
+    });
+    return { s: 204 };
+  }
+
+  /** Requests the hub hasn't answered yet. */
+  async enrollments(readHash: string): Promise<Out<{ items: { id: string; data: string }[] }>> {
+    const bad = this.hubAuth(readHash);
+    if (bad) return { s: bad };
+    this.enrollPurge();
+    const items = this.sql
+      .exec<{ id: string; data: string }>("SELECT id, data FROM enrolls WHERE reply IS NULL ORDER BY ts, id")
+      .toArray();
+    return { s: 200, b: { items } };
+  }
+
+  /** The hub's answer to one request. Each request is answered once. */
+  async enrollReply(readHash: string, id: string, data: string): Promise<Out> {
+    const bad = this.hubAuth(readHash);
+    if (bad) return { s: bad };
+    this.enrollPurge();
+    const r = this.sql.exec<Enroll>("SELECT * FROM enrolls WHERE id = ?", id).toArray()[0];
+    if (!r) return { s: 404 };
+    if (r.reply !== null) return { s: 409 };
+    this.sql.exec("UPDATE enrolls SET reply = ? WHERE id = ?", data, id);
+    return { s: 204 };
+  }
+
+  /** A machine's request, with the invite's key. */
+  async enroll(enrollHash: string, id: string, data: string): Promise<Out> {
+    const bad = this.enrollAuth(enrollHash);
+    if (bad) return { s: bad };
+    if (this.sql.exec("SELECT 1 FROM enrolls WHERE id = ?", id).toArray().length > 0) return { s: 409 };
+    // answered ones count too (they're kept an hour): an hourly cap per box, after the key check
+    const c = this.sql
+      .exec<{ all: number; waiting: number }>("SELECT COUNT(*) AS \"all\", COALESCE(SUM(reply IS NULL), 0) AS waiting FROM enrolls")
+      .one();
+    if (c.waiting >= LIMITS.enrollPending || c.all >= LIMITS.enrollKept) return { s: 507 };
+    const now = Date.now();
+    this.sql.exec("INSERT INTO enrolls (id, data, ts) VALUES (?, ?, ?)", id, data, now);
+    // gone within the hour, even in a box nobody calls: wake up then, not just at the daily alarm
+    const at = await this.ctx.storage.getAlarm();
+    if (at === null || at > now + LIMITS.enrollMs + MINUTE) {
+      await this.ctx.storage.setAlarm(now + LIMITS.enrollMs + MINUTE);
+      this.alarmSet = true;
+    }
+    this.notify();
+    return { s: 201 };
+  }
+
+  /** The hub's answer, if there is one yet. Only with the invite's key and the request's ID. */
+  async enrollAnswer(enrollHash: string, id: string): Promise<Out<{ reply: string | null }>> {
+    const bad = this.enrollAuth(enrollHash);
+    if (bad) return { s: bad };
+    const r = this.sql.exec<Enroll>("SELECT * FROM enrolls WHERE id = ?", id).toArray()[0];
+    if (!r) return { s: 404 };
+    return { s: 200, b: { reply: r.reply } };
+  }
+
   // ---- housekeeping ----
 
   /** Daily: drop items and receipts older than 7 days, and the whole box once its hub is gone for 90. */
@@ -232,6 +317,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
       this.sql.exec("DELETE FROM receipts WHERE ts < ?", cut);
       this.recount();
     });
+    this.enrollPurge();
     await this.ctx.storage.setAlarm(now + DAY);
     this.alarmSet = true;
   }
@@ -270,6 +356,38 @@ export class Box extends DurableObject<Cloudflare.Env> {
     return null;
   }
 
+  /** 404 if there's no box, 401 for a wrong invite key or none set, else null. Purges old requests. */
+  private enrollAuth(enrollHash: string): number | null {
+    if (!this.exists()) return 404;
+    const want = this.get("enroll");
+    if (want === undefined || !same(enrollHash, String(want))) return 401;
+    this.enrollPurge();
+    return null;
+  }
+
+  /** Is this hash already the read key, the invite key, or another machine's send key? */
+  private roleTaken(hash: string, as: "enroll" | "send", machine?: string): boolean {
+    if (same(hash, String(this.get("read")))) return true;
+    const inv = this.get("enroll");
+    if (as === "send" && inv !== undefined && same(hash, String(inv))) return true;
+    const sends = this.sql.exec<{ id: string; send_hash: string }>("SELECT id, send_hash FROM machines").toArray();
+    return sends.some((m) => m.id !== machine && same(hash, m.send_hash));
+  }
+
+  private enrollTable(): void {
+    this.sql.exec(ENROLL_TABLE);
+  }
+
+  private enrollPurge(): void {
+    this.enrollTable();
+    this.sql.exec("DELETE FROM enrolls WHERE ts < ?", Date.now() - LIMITS.enrollMs);
+  }
+
+  private enrollWaiting(): number {
+    this.enrollTable();
+    return this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM enrolls WHERE reply IS NULL").one().n;
+  }
+
   private machine(id: string, sendHash: string): Machine | number {
     if (!this.exists()) return 404;
     const m = this.sql.exec<Machine>("SELECT * FROM machines WHERE id = ?", id).toArray()[0];
@@ -297,7 +415,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
   private notify(): void {
     const sockets = this.ctx.getWebSockets();
     if (sockets.length === 0) return;
-    const msg = JSON.stringify({ n: this.waiting() });
+    const msg = JSON.stringify({ n: this.waiting(), e: this.enrollWaiting() });
     for (const ws of sockets) {
       try {
         ws.send(msg);

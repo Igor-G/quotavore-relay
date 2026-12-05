@@ -305,7 +305,7 @@ describe("websocket", () => {
     };
   }
 
-  it("tells the hub how many items wait, on connect and when one arrives", async () => {
+  it("tells the hub how many items and invite requests wait, on connect and when one arrives", async () => {
     const h = await newBox();
     const a = await addMachine(h);
     await ok(send(h, a, blob(1)), 201);
@@ -315,10 +315,15 @@ describe("websocket", () => {
     const ws = res.webSocket!;
     ws.accept();
     const m = messages(ws);
-    expect(JSON.parse(await m.next())).toEqual({ n: 1 });
+    expect(JSON.parse(await m.next())).toEqual({ n: 1, e: 0 });
 
     await ok(send(h, a, blob(1)), 201);
-    expect(JSON.parse(await m.next())).toEqual({ n: 2 });
+    expect(JSON.parse(await m.next())).toEqual({ n: 2, e: 0 });
+
+    const E = hex(32);
+    await ok(call("PUT", `/v1/box/${h.box}/enroll`, { key: h.R, body: { enroll_hash: await hash(E) } }), 204);
+    await ok(call("POST", `/v1/box/${h.box}/enroll`, { key: E, body: { id: hex(16), data: blob(8) } }), 201);
+    expect(JSON.parse(await m.next())).toEqual({ n: 2, e: 1 });
 
     ws.send("ping");
     expect(await m.next()).toBe("pong");

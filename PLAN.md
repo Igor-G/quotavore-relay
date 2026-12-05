@@ -107,6 +107,7 @@ This section is the contract between the relay and Tokenhog.
   | 401 | `unauthorized` | Missing or wrong key |
   | 404 | `not_found` | |
   | 413 | `too_large` | |
+  | 409 | `conflict` | Already there (an invite request ID, an answer), or a key that has another role |
   | 429 | `rate_limited` | |
   | 507 | `full` | The machine or box is at its cap: keep the data, try later |
 
@@ -126,7 +127,7 @@ This section is the contract between the relay and Tokenhog.
 | `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipts with `seq ≤ upto` |
 | `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 4 MiB per response |
 | `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and queues the receipts, in one transaction |
-| `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>}` on connect and whenever an item arrives. It answers the text `ping` with `pong`. It hibernates while idle |
+| `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>, "e": <invite requests waiting>}` on connect and whenever either arrives. It answers the text `ping` with `pong`. It hibernates while idle |
 
 **Limits, checked inside the Durable Object so they hold exactly:**
 - Per machine: 2 MiB of queued items and 200 items. Over that, `507`.
@@ -168,6 +169,33 @@ guess per attempt, like anyone else; this is how magic-wormhole does it.
   Each message is JSON, sent base64-encoded as the nameplate message's `data`.
 - **The relay URL for joining** is the official relay unless the joiner gives `--relay URL`. A
   self-hosted hub shows its relay in the join line.
+
+### Invites, for machines that join by themselves
+
+The hub can give out an invite (in Tokenhog, a private skill on the user's claude.ai account). It
+holds a secret `E` and the hub's X25519 public key. The invite key is `hex(derive("relay-enroll", E))`,
+and the relay stores its hash, like other keys. A machine with the invite leaves one sealed request
+under a random ID; the hub answers under the same ID. The request is sealed to the hub's public key
+and the answer to the machine's one-time key, so the relay can read neither.
+
+| Call | Key | Body → response |
+|---|---|---|
+| `PUT /v1/box/{box}/enroll` | R | `{"enroll_hash"}` → 204. Sets the invite's key; a different one drops the old one's requests. `409` if it's the read key or a send key |
+| `DELETE /v1/box/{box}/enroll` | R | → 204. Removes it and drops its requests |
+| `POST /v1/box/{box}/enroll` | the invite key | `{"id", "data"}` (`id` 32 hex, `data` ≤ 4 KiB decoded) → 201. `409` if the ID is taken; `507` with 8 waiting or 16 kept |
+| `GET /v1/box/{box}/enroll/{id}` | the invite key | → 200 `{"reply": <data> or null}` |
+| `GET /v1/box/{box}/enrollments` | R | → 200 `{"items": [{"id", "data"}]}`. Requests not answered yet |
+| `POST /v1/box/{box}/enroll/{id}/reply` | R | `{"data"}` (≤ 16 KiB decoded) → 204. Once per request: `409` after that |
+
+- `409` is `conflict` in the error table.
+- Requests and answers are deleted an hour after the request (the box wakes up for it).
+- A box keeps at most 16 requests, answered or not, so 16 an hour. That's counted after the
+  invite key is checked: a caller without it writes nothing, and there is no per-address limit
+  (it would have to write before checking the key).
+- Each key has one role: a machine's send key can't be the read key, the invite key or another
+  machine's (`409`), nor the invite key one of those.
+- The WebSocket message also says how many requests wait: `{"n", "e"}`.
+- A box without an invite answers `401` to the invite calls; one that doesn't exist, `404`.
 
 ### What Tokenhog puts inside the sealed data
 

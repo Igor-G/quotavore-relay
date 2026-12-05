@@ -15,6 +15,7 @@ import {
   isBox,
   isKey,
   isMachine,
+  isRequest,
   json,
   nameplate,
   randomHex,
@@ -46,6 +47,8 @@ const BODY = {
   item: b64max(LIMITS.itemBytes) + 256,
   done: (LIMITS.boxMachines + 1) * (b64max(LIMITS.receiptBytes) + 32) + 256,
   nameplate: b64max(LIMITS.nameplateBytes) + 256,
+  enroll: b64max(LIMITS.enrollBytes) + 256,
+  enrollReply: b64max(LIMITS.enrollReplyBytes) + 256,
 };
 
 export default {
@@ -78,6 +81,9 @@ async function route(req: Request, env: Env): Promise<Response> {
     const box = p[2];
     const rest = p.slice(3).join("/");
     const stub = () => env.BOX.get(env.BOX.idFromName(box));
+
+    // invites: the hub (read key) sets the invite's key and answers; a machine (invite key) asks
+    if (p[3] === "enroll" || (p[3] === "enrollments" && p.length === 4)) return enroll(req, env, p, stub);
 
     // calls with the hub's read key
     const hubCall: Record<string, true> = { "DELETE ": true, "GET in": true, "POST done": true, "GET ws": true, "POST nameplate": true };
@@ -189,6 +195,49 @@ async function createBox(req: Request, env: Env): Promise<Response> {
     if (await env.BOX.get(env.BOX.idFromName(box)).init(body.v.read_hash)) return json({ box }, 201);
   }
   return json({ error: "internal" }, 500);
+}
+
+/** Requests from machines holding the hub's invite, and the hub's answers. */
+async function enroll(req: Request, env: Env, p: string[], stub: () => DurableObjectStub<Box>): Promise<Response> {
+  const m = req.method;
+  const key = bearer(req);
+  if (!key) return err(401);
+  const h = await sha256hex(key);
+  // the hub's calls
+  if (p[3] === "enrollments") return m === "GET" ? respond(await stub().enrollments(h)) : err(404);
+  if (p.length === 4 && (m === "PUT" || m === "DELETE")) {
+    if (m === "DELETE") return respond(await stub().setEnroll(h, null));
+    const body = await readJson(req, BODY.small);
+    if ("s" in body) return err(body.s);
+    if (!isKey(body.v.enroll_hash)) return err(400);
+    return respond(await stub().setEnroll(h, body.v.enroll_hash));
+  }
+  if (p.length === 6 && p[5] === "reply" && m === "POST") {
+    if (!isRequest(p[4])) return err(400);
+    const body = await readJson(req, BODY.enrollReply);
+    if ("s" in body) return err(body.s);
+    const size = b64len(body.v.data);
+    if (size === null) return err(400);
+    if (size > LIMITS.enrollReplyBytes) return err(413);
+    return respond(await stub().enrollReply(h, p[4], body.v.data as string));
+  }
+  // a machine's calls
+  if (p.length === 5 && m === "GET") {
+    if (!isRequest(p[4])) return err(400);
+    return respond(await stub().enrollAnswer(h, p[4]));
+  }
+  if (p.length === 4 && m === "POST") {
+    const body = await readJson(req, BODY.enroll);
+    if ("s" in body) return err(body.s);
+    if (!isRequest(body.v.id)) return err(400);
+    const size = b64len(body.v.data);
+    if (size === null) return err(400);
+    if (size > LIMITS.enrollBytes) return err(413);
+    // no per-address limit: it would write before the key is checked. The box caps requests
+    // itself, after checking the invite key, so without the key nothing is written.
+    return respond(await stub().enroll(h, body.v.id, body.v.data as string));
+  }
+  return err(404);
 }
 
 async function done(req: Request, rh: string, stub: () => DurableObjectStub<Box>): Promise<Response> {
