@@ -107,6 +107,7 @@ This section is the contract between the relay and Tokenhog.
   | 401 | `unauthorized` | Missing or wrong key |
   | 404 | `not_found` | |
   | 413 | `too_large` | |
+  | 415 | `json_only` | A JSON body sent without `Content-Type: application/json` |
   | 409 | `conflict` | Already there (an invite request ID, an answer), or a key that has another role |
   | 429 | `rate_limited` | |
   | 507 | `full` | The machine or box is at its cap: keep the data, try later |
@@ -118,22 +119,26 @@ This section is the contract between the relay and Tokenhog.
 
 | Call | Key | Body → response |
 |---|---|---|
-| `POST /v1/box` | none, limited per IP (10 an hour) | `{"read_hash"}` → 201 `{"box"}` |
+| `POST /v1/box` | none, limited per address (10 an hour), from everyone (60 an hour) and in boxes alive (600) | `{"read_hash"}` → 201 `{"box"}`; `507` when the relay holds its maximum of boxes |
 | `DELETE /v1/box/{box}` | R | → 204. Deletes everything |
 | `PUT /v1/box/{box}/machines/{machine_id}` | R | `{"send_hash"}` → 204. Registers a machine, or changes its key |
 | `DELETE /v1/box/{box}/machines/{machine_id}` | R | → 204. Revokes it and drops its queued items and receipts |
 | `POST /v1/box/{box}/in` | S | `{"data"}` (sealed batch, ≤ 1 MiB decoded) → 201 `{"seq", "receipts": [{"seq", "data"}]}`. `seq` is the box's own counter |
 | `GET /v1/box/{box}/receipts` | S | → 200 `{"receipts": [{"seq", "data"}]}`. For a machine with nothing to send |
 | `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipts with `seq ≤ upto` |
-| `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 4 MiB per response |
+| `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 2 MiB per response (always at least one item) |
 | `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and queues the receipts, in one transaction |
 | `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>, "e": <invite requests waiting>}` on connect and whenever either arrives. It answers the text `ping` with `pong`. It hibernates while idle |
 
 **Limits, checked inside the Durable Object so they hold exactly:**
 - Per machine: 2 MiB of queued items and 200 items. Over that, `507`.
-- Per box: 32 machines and 16 MiB in total.
-- Receipts: at most 16 KiB each. A machine keeps its newest 64. They don't count toward the box's
-  16 MiB, since only the hub writes them. A receipt for a machine that isn't registered is dropped.
+- Per box: 32 machines; 4 MiB for waiting items, receipts and invite requests with their replies,
+  together; a database of at most 8 MiB, indexes included. Over that, `507`. A `done` whose
+  receipts don't fit is refused whole: nothing is deleted.
+- Per box, 2,000 writes an hour (sends, `done`, acks, machine and invite changes), counted in
+  memory; over that, `429`.
+- Receipts: at most 16 KiB each. A machine keeps its newest 64; a box holds 512 in all. A receipt for
+  a machine that isn't registered is dropped.
 - Expiry: items and receipts older than 7 days are deleted by an alarm.
 - Abandoned boxes: a box whose hub hasn't called for 90 days deletes itself.
 - Every call from the hub updates "hub last seen" (written at most once an hour).
@@ -151,14 +156,21 @@ guess per attempt, like anyone else; this is how magic-wormhole does it.
 | Call | Key | Body → response |
 |---|---|---|
 | `POST /v1/box/{box}/nameplate` | R | → 201 `{"nameplate"}`. The relay remembers which box owns it |
-| `POST /v1/nameplate/{n}/{side}` | `side=hub`: R of the owning box; `side=joiner`: none | `{"data"}` (≤ 4 KiB decoded) → 201 `{"i"}` |
-| `GET /v1/nameplate/{n}/{side}?after={i}` | as above | → 200 `{"msgs": [{"i", "data"}]}`. The messages the **other** side posted after `i` |
+| `POST /v1/nameplate/{n}/{side}` | `side=hub`: R of the owning box; `side=joiner`: none | `{"data", "to"?}` (≤ 4 KiB decoded) → 201 `{"i"}`. `to`, hub side only: a joiner's tag (16 hex) |
+| `GET /v1/nameplate/{n}/{side}?after={i}` | as above | → 200 `{"msgs": [{"i", "data", "from"?}]}`. The messages the **other** side posted after `i`. The hub gets each joiner message's `from` tag; a joiner gets the hub messages addressed `to` it or to no one |
 | `DELETE /v1/nameplate/{n}` | R of the owning box | → 204 |
 
-- At most 2 messages from the joiner side and 2 from the hub side. Then it's spent: a third
-  message from a side gets `404`, as does an expired or deleted nameplate.
+- **Joiner tags.** Anyone can post on the joiner side, so a stranger may post first. Each joining
+  address (IPv4, or IPv6 /64) gets a tag on that nameplate: 64 bits of a hash of the nameplate, its
+  creation time and the hashed address. Tags differ between nameplates, and say nothing about the
+  address. The hub sees which tag sent each message and can answer one joiner with `to`, so a
+  stranger's message doesn't spoil the real joiner's exchange. A hub that never sends `to` works as
+  before: every joiner sees all its messages.
+- At most 2 messages per joiner tag, 8 from the joiner side in all, and 8 from the hub side. Over
+  that `404`, as for an expired or deleted nameplate.
 - A box holds at most 2 live nameplates; creating a third deletes the oldest.
-- The joiner side needs no key, so its messages are limited to 20 an hour per IP address.
+- The joiner side needs no key, so its calls are limited per address: 20 messages an hour, and 60
+  calls (reads and messages) a minute, so nameplates can't be scanned.
 - **The exchange:**
   1. The joiner sends `{"t": "pake", "msg"}`.
   2. The hub answers `{"t": "pake", "msg"}`.
@@ -250,8 +262,15 @@ include hooks, which run commands, this channel must never carry settings themse
 ## Abuse and cost
 
 **Abuse controls:**
-- Creating boxes and joiner messages are limited per IP address, by a small Durable Object per
-  hashed address (Cloudflare's rate limiting binding only counts per 10 or 60 seconds).
+- Creating boxes and joiner messages are limited per address (IPv4, or IPv6 /64), by a small
+  Durable Object per hashed address. Box creation is also capped for everyone together (60 an hour)
+  and in boxes alive (600, counted by one Durable Object), so the account's storage can't be filled.
+- Every call, and a joiner's nameplate calls, are also limited per address with Cloudflare's rate
+  limiting binding (300 and 60 a minute): counted in memory, without storage.
+- Per box: a byte budget that covers receipts and invite requests too, a database ceiling, and an
+  hourly write allowance. Deleting nothing writes nothing.
+- JSON bodies need `Content-Type: application/json`, so a web page can't call the relay through its
+  visitors' browsers (that needs a CORS preflight, which the relay never answers).
 - Size caps above.
 - The Worker rejects oversized bodies and malformed IDs before waking a mailbox.
 - Nothing is logged beyond Cloudflare's defaults.
@@ -259,11 +278,13 @@ include hooks, which run commands, this channel must never carry settings themse
 **Cloudflare free tier:**
 - **Limits:** 100k Worker requests a day, 100k Durable Object requests a day, 100k rows written a
   day, 5 GB stored.
-- **Each user needs:** with the WebSocket design, a few hundred requests and writes a day for one
-  hub and two machines.
-- **So:** one person's own relay is free. The shared relay at `relay.tokenhog.dev` fits a few
-  hundred active users.
-- **Beyond that:** the Workers Paid plan, $5 a month, covers about a thousand. Until then, when a
+- **Each user needs:** with the WebSocket design, a few hundred requests a day for one hub and two
+  machines. Rows written are tighter: about 15 per batch, so a machine sending all day writes about
+  1,500.
+- **So:** one person's own relay is free. On Free, the shared relay at `relay.tokenhog.dev` fits a
+  few dozen machines a day.
+- **Beyond that:** the Workers Paid plan, $5 a month, covers far more (rows written are billed, not
+  capped); raise `MAX_BOXES` with it. Until then, when a
   daily limit runs out, machines fall back to direct connections or keep their data locally.
 - **To confirm:** the per-object storage limit on Free (the docs say both 1 GB and 10 GB) and the
   Durable Object CPU limit on Free.

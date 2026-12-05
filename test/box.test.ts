@@ -1,6 +1,6 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { DAY, KiB, MiB } from "../src/util";
+import { DAY, KiB, LIMITS, MiB } from "../src/util";
 import { addMachine, blob, boxStub, call, code, hash, hex, newBox, ok, send } from "./helpers";
 
 type Items = { items: { seq: number; machine: string; data: string }[]; more: boolean };
@@ -153,25 +153,112 @@ describe("limits", () => {
     for (let i = 0; i < 199; i++) await ok(send(h, b, blob(1)), 201);
     expect(await code(send(h, b, blob(1)))).toEqual([507, "full"]);
 
-    // the hub collects everything: room again
-    const page = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
-    const last = page.items[page.items.length - 1].seq;
-    expect(page.more).toBe(false);
-    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: last } }), 204);
+    // the hub collects everything (two pages): room again
+    const p1 = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    expect(p1.more).toBe(true);
+    const p2 = await ok<Items>(call("GET", `/v1/box/${h.box}/in?after=${p1.items.at(-1)!.seq}`, { key: h.R }), 200);
+    expect(p2.more).toBe(false);
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: p2.items.at(-1)!.seq } }), 204);
     await ok(send(h, a, blob(MiB)), 201);
     await ok(send(h, b, blob(1)), 201);
   });
 
-  it("holds 16 MiB per box", async () => {
+  it("holds 4 MiB per box, receipts included", async () => {
     const h = await newBox();
     const ms = [];
-    for (let i = 0; i < 9; i++) ms.push(await addMachine(h));
-    const one = blob(MiB);
-    for (const m of ms.slice(0, 8)) {
-      await ok(send(h, m, one), 201);
-      await ok(send(h, m, one), 201);
-    }
-    expect(await code(send(h, ms[8], blob(1)))).toEqual([507, "full"]);
+    for (let i = 0; i < 3; i++) ms.push(await addMachine(h));
+    const t = await ok<{ seq: number }>(send(h, ms[2], blob(100)), 201);
+    // 2 MiB per machine: fill the box to exactly 4 MiB
+    for (const [m, n] of [[ms[0], MiB], [ms[0], MiB], [ms[1], MiB], [ms[1], MiB - 100]] as const) await ok(send(h, m, blob(n)), 201);
+    expect(await code(send(h, ms[2], blob(1)))).toEqual([507, "full"]);
+    // a receipt takes room too: deleting the 100-byte batch doesn't make room for 16 KiB, so the
+    // whole call is refused and nothing is deleted
+    const r = { [ms[2].mid]: blob(16 * KiB) };
+    expect(await code(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: t.seq, receipts: r } }))).toEqual([507, "full"]);
+    expect((await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200)).items[0].seq).toBe(t.seq);
+    // once the hub collects more, there's room for both
+    const p1 = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: p1.items[1].seq, receipts: r } }), 204);
+    await ok(send(h, ms[2], blob(1)), 201);
+  });
+
+  it("holds 512 receipts per box", async () => {
+    const h = await newBox();
+    const ms = [];
+    for (let i = 0; i < 32; i++) ms.push(await addMachine(h));
+    const all = Object.fromEntries(ms.map((m) => [m.mid, "AAAA"]));
+    for (let i = 0; i < 16; i++) await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: all } }), 204);
+    expect(await code(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [ms[0].mid]: "AAAA" } } }))).toEqual([
+      507,
+      "full",
+    ]);
+    // a machine that picks up its receipts makes room
+    const got = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: ms[0].S, machine: ms[0].mid }), 200);
+    await ok(call("POST", `/v1/box/${h.box}/receipts/ack`, { key: ms[0].S, machine: ms[0].mid, body: { upto: got.receipts.at(-1)!.seq } }), 204);
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [ms[0].mid]: "AAAA" } } }), 204);
+  });
+
+  it("recounts only the machines whose batches it deleted", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    const b = await addMachine(h);
+    const s = await ok<{ seq: number }>(send(h, a, blob(10)), 201);
+    await ok(send(h, b, blob(20)), 201);
+    const queues = () =>
+      runInDurableObject(boxStub(h.box), (_, state) =>
+        Object.fromEntries(
+          state.storage.sql.exec<{ id: string; q_bytes: number }>("SELECT id, q_bytes FROM machines").toArray().map((m) => [m.id, m.q_bytes]),
+        ),
+      );
+    // mark b's count: a write to b's row would put the real value back
+    await runInDurableObject(boxStub(h.box), (_, state) => {
+      state.storage.sql.exec("UPDATE machines SET q_bytes = 999 WHERE id = ?", b.mid);
+    });
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0 } }), 204);
+    expect(await queues()).toEqual({ [a.mid]: 10, [b.mid]: 999 });
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: s.seq } }), 204);
+    expect(await queues()).toEqual({ [a.mid]: 0, [b.mid]: 999 });
+  });
+
+  it("limits writes per box per hour", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    await runInDurableObject(boxStub(h.box), (box) => {
+      Object.assign(box, { writes: LIMITS.boxWritesPerHour, writesFrom: Date.now() });
+    });
+    expect(await code(send(h, a, blob(1)))).toEqual([429, "rate_limited"]);
+    expect(await code(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0 } }))).toEqual([429, "rate_limited"]);
+    expect(await code(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, body: { send_hash: await hash(hex(32)) } }))).toEqual([
+      429,
+      "rate_limited",
+    ]);
+    // reading isn't writing
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    // a new hour
+    await runInDurableObject(boxStub(h.box), (box) => {
+      Object.assign(box, { writesFrom: Date.now() - LIMITS.hourMs });
+    });
+    await ok(send(h, a, blob(1)), 201);
+  });
+
+  it("writes nothing new once the database reaches its ceiling", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    await runInDurableObject(boxStub(h.box), (box) => {
+      Object.assign(box, { maxDb: 1 });
+    });
+    expect(await code(send(h, a, blob(1)))).toEqual([507, "full"]);
+    expect(await code(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, body: { send_hash: await hash(hex(32)) } }))).toEqual([
+      507,
+      "full",
+    ]);
+    expect(await code(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [a.mid]: "AAAA" } } }))).toEqual([
+      507,
+      "full",
+    ]);
+    // what's there can still be collected and deleted
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    await ok(call("DELETE", `/v1/box/${h.box}/machines/${a.mid}`, { key: h.R }), 204);
   });
 
   it("registers at most 32 machines, but still lets one change its key", async () => {
@@ -187,17 +274,16 @@ describe("limits", () => {
     await addMachine(h);
   });
 
-  it("pages at 4 MiB, always at least one item", async () => {
+  it("pages at 2 MiB, always at least one item", async () => {
     const h = await newBox();
     const a = await addMachine(h);
     const b = await addMachine(h);
-    const c = await addMachine(h);
     const one = blob(MiB);
-    for (const m of [a, a, b, b, c]) await ok(send(h, m, one), 201);
+    for (const m of [a, a, b]) await ok(send(h, m, one), 201);
     const p1 = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
-    expect(p1.items).toHaveLength(4);
+    expect(p1.items).toHaveLength(2);
     expect(p1.more).toBe(true);
-    const p2 = await ok<Items>(call("GET", `/v1/box/${h.box}/in?after=${p1.items[3].seq}`, { key: h.R }), 200);
+    const p2 = await ok<Items>(call("GET", `/v1/box/${h.box}/in?after=${p1.items[1].seq}`, { key: h.R }), 200);
     expect(p2.items).toHaveLength(1);
     expect(p2.more).toBe(false);
   });

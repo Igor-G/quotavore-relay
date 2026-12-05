@@ -24,3 +24,29 @@ class_name = "Limiter"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Box", "Nameplates", "Limiter"]
+
+[[durable_objects.bindings]]
+name = "CENSUS"
+class_name = "Census"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Census"]
+
+# Per-address caps counted in memory at each Cloudflare location (no storage, no Durable Object):
+# every /v1 call, and a joiner's nameplate calls, which need no key.
+[[ratelimits]]
+name = "RATE"
+namespace_id = "1001"
+simple = { limit = 300, period = 60 }
+
+[[ratelimits]]
+name = "PLATE"
+namespace_id = "1002"
+simple = { limit = 60, period = 60 }
+
+[vars]
+# new boxes per hour from everyone together, and boxes alive at once (each box holds at most
+# 8 MiB, so MAX_BOXES x 8 MiB must fit the account's storage: 5 GB on the free plan)
+BOXES_PER_HOUR = "60"
+MAX_BOXES = "600"

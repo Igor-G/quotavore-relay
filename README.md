@@ -45,10 +45,14 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 |---|---|
 | One sealed batch | 1 MiB |
 | Queued per machine | 2 MiB or 200 batches, then `507 full`: the machine keeps its data and tries later |
-| Per box | 32 machines, 16 MiB |
-| Receipts | 16 KiB each, a machine's newest 64 |
-| New boxes | 10 an hour per IP address |
-| Pairing | a nameplate lives 10 minutes; each side posts at most twice; a box holds 2 at a time; 20 joiner messages an hour per IP address |
+| Per box | 32 machines; 4 MiB for waiting batches, receipts and invite requests together; an 8 MiB database; 2,000 writes an hour |
+| Receipts | 16 KiB each, a machine's newest 64, 512 per box |
+| New boxes | 10 an hour per address, 60 an hour from everyone, 600 alive at once (`BOXES_PER_HOUR` and `MAX_BOXES` in `wrangler.toml`) |
+| Every call | 300 a minute per address |
+| Pairing | a nameplate lives 10 minutes; each joining address posts at most twice, 8 joiner and 8 hub messages in all; a box holds 2 at a time; 20 joiner messages an hour and 60 joiner calls a minute per address |
+
+"Per address" means an IPv4 address, or an IPv6 /64. JSON bodies must be sent as
+`application/json` (`415` otherwise), so a web page can't make its visitors' browsers call the relay.
 | Invites | 4 KiB a request; per box 8 waiting and 16 kept, each kept an hour. Only invite holders can leave one |
 
 The full API is in [PLAN.md](PLAN.md#relay-api-v1), the contract Tokenhog is built against.
@@ -78,9 +82,15 @@ shows carries the relay's address, so other machines follow it.
 Cloudflare's free plan allows 100,000 Worker requests, 100,000 Durable Object requests and 100,000
 rows written a day, and 5 GB of storage. One hub with a few machines makes a few hundred requests a
 day: machines send every few minutes while they're in use, and the hub waits on a hibernating
-WebSocket, which costs nothing while idle. Your own relay is free; the shared one fits a few hundred
-active users. If a daily allowance runs out, machines fall back to direct connections or keep their
-data until the next day.
+WebSocket, which costs nothing while idle. Rows written are the tighter allowance: each batch costs
+about 15 rows (queued, confirmed, receipt picked up), so a machine sending all day writes about 1,500.
+Your own relay is free; on the free plan the shared one fits a few dozen machines a day. If a daily
+allowance runs out, machines fall back to direct connections or keep their data until the next day.
+
+The caps above keep one caller from using up the account: a box can't grow past 8 MiB, and
+`MAX_BOXES` × 8 MiB stays under the 5 GB. On the paid plan, raise `MAX_BOXES` to match its storage.
+For a public relay, also add a rate limiting rule for the hostname in the Cloudflare dashboard
+(Security › WAF): it stops a flood before it reaches the Worker, where every request counts.
 
 ## Development
 
@@ -96,6 +106,7 @@ src/index.ts        the Worker: routing, validation, size limits, per-address li
 src/box.ts          one Durable Object per box: the queue, receipts, caps, expiry, WebSocket
 src/nameplates.ts   short-lived nameplates for pairing across the internet
 src/limiter.ts      per-address counters
+src/census.ts       how many boxes are alive
 src/util.ts         limits, validation and responses
 test/               tests (Vitest in the Workers runtime)
 PLAN.md             the protocol and API

@@ -5,7 +5,7 @@ import { KiB } from "../src/util";
 import { blob, call, code, hex, newBox, ok, type Hub } from "./helpers";
 
 const msg = (o: unknown) => btoa(JSON.stringify(o));
-type Msgs = { msgs: { i: number; data: string }[] };
+type Msgs = { msgs: { i: number; data: string; from?: string }[] };
 
 async function plate(h: Hub): Promise<number> {
   const { nameplate } = await ok<{ nameplate: number }>(call("POST", `/v1/box/${h.box}/nameplate`, { key: h.R }), 201);
@@ -13,7 +13,7 @@ async function plate(h: Hub): Promise<number> {
 }
 
 describe("nameplates", () => {
-  it("lets a joiner and a hub exchange two messages each, then it's spent", async () => {
+  it("lets a joiner and a hub exchange messages: two per joining address", async () => {
     const h = await newBox();
     const n = await plate(h);
     expect(n).toBeGreaterThanOrEqual(1);
@@ -34,8 +34,8 @@ describe("nameplates", () => {
     expect(fromJoiner.msgs.map((m) => m.i)).toEqual([j2.i]);
     await ok(call("POST", `/v1/nameplate/${n}/hub`, { key: h.R, body: { data: msg({ t: "reply", sealed: "DD" }) } }), 201);
 
+    // this address has had its two
     expect(await code(call("POST", `/v1/nameplate/${n}/joiner`, { body: { data: msg({ t: "hello" }) } }))).toEqual([404, "not_found"]);
-    expect(await code(call("POST", `/v1/nameplate/${n}/hub`, { key: h.R, body: { data: msg({ t: "fail" }) } }))).toEqual([404, "not_found"]);
     const all = await ok<Msgs>(call("GET", `/v1/nameplate/${n}/joiner?after=${j2.i}`), 200);
     expect(all.msgs.map((m) => JSON.parse(atob(m.data)).t)).toEqual(["reply"]);
   });
@@ -99,5 +99,80 @@ describe("nameplates", () => {
     }
     expect(await code(call("POST", `/v1/nameplate/77/joiner`, { body: { data: "AAAA" }, ip: "198.51.100.7" }))).toEqual([429, "rate_limited"]);
     expect((await code(call("POST", `/v1/nameplate/77/joiner`, { body: { data: "AAAA" }, ip: "198.51.100.8" })))[0]).not.toBe(429);
+  });
+
+  it("a stranger posting first doesn't use up the real joiner's turn", async () => {
+    const h = await newBox();
+    const n = await plate(h);
+    const [stranger, joiner] = [{ ip: "192.0.2.10" }, { ip: "192.0.2.20" }];
+    await ok(call("POST", `/v1/nameplate/${n}/joiner`, { body: { data: msg({ t: "pake", msg: "XX" }) }, ...stranger }), 201);
+    await ok(call("POST", `/v1/nameplate/${n}/joiner`, { body: { data: msg({ t: "pake", msg: "AA" }) }, ...joiner }), 201);
+
+    // the hub sees who sent what, as a tag per address
+    const seen = await ok<Msgs>(call("GET", `/v1/nameplate/${n}/hub?after=0`, { key: h.R }), 200);
+    expect(seen.msgs).toHaveLength(2);
+    const [fs, fj] = seen.msgs.map((m) => m.from!);
+    expect(fs).toMatch(/^[0-9a-f]{16}$/);
+    expect(fj).toMatch(/^[0-9a-f]{16}$/);
+    expect(fs).not.toBe(fj);
+
+    // an answer to one joiner reaches only that joiner; one to no one reaches both
+    const toJ = await ok<{ i: number }>(call("POST", `/v1/nameplate/${n}/hub`, { key: h.R, body: { data: msg({ t: "pake", msg: "BB" }), to: fj } }), 201);
+    const toS = await ok<{ i: number }>(call("POST", `/v1/nameplate/${n}/hub`, { key: h.R, body: { data: msg({ t: "fail" }), to: fs } }), 201);
+    const all = await ok<{ i: number }>(call("POST", `/v1/nameplate/${n}/hub`, { key: h.R, body: { data: msg({ t: "note" }) } }), 201);
+    const forJ = await ok<Msgs>(call("GET", `/v1/nameplate/${n}/joiner?after=0`, joiner), 200);
+    expect(forJ.msgs.map((m) => m.i)).toEqual([toJ.i, all.i]);
+    expect(forJ.msgs[0]).not.toHaveProperty("from");
+    const forS = await ok<Msgs>(call("GET", `/v1/nameplate/${n}/joiner?after=0`, stranger), 200);
+    expect(forS.msgs.map((m) => m.i)).toEqual([toS.i, all.i]);
+
+    // the real joiner still has its hello
+    const hello = await ok<{ i: number }>(call("POST", `/v1/nameplate/${n}/joiner`, { body: { data: msg({ t: "hello" }) }, ...joiner }), 201);
+    const next = await ok<Msgs>(call("GET", `/v1/nameplate/${n}/hub?after=${seen.msgs[1].i}`, { key: h.R }), 200);
+    expect(next.msgs.map((m) => [m.i, m.from])).toEqual([[hello.i, fj]]);
+
+    // a tag is per nameplate: the same address gets another on the next one
+    const n2 = await plate(h);
+    await ok(call("POST", `/v1/nameplate/${n2}/joiner`, { body: { data: msg({ t: "pake" }) }, ...joiner }), 201);
+    const other = await ok<Msgs>(call("GET", `/v1/nameplate/${n2}/hub?after=0`, { key: h.R }), 200);
+    expect(other.msgs[0].from).not.toBe(fj);
+  });
+
+  it("holds 8 joiner messages and 8 hub messages per nameplate", async () => {
+    const h = await newBox();
+    const n = await plate(h);
+    for (let a = 1; a <= 4; a++) {
+      for (let k = 0; k < 2; k++) await ok(call("POST", `/v1/nameplate/${n}/joiner`, { body: { data: "AAAA" }, ip: `192.0.2.${100 + a}` }), 201);
+    }
+    expect(await code(call("POST", `/v1/nameplate/${n}/joiner`, { body: { data: "AAAA" }, ip: "192.0.2.105" }))).toEqual([404, "not_found"]);
+    for (let k = 0; k < 8; k++) await ok(call("POST", `/v1/nameplate/${n}/hub`, { key: h.R, body: { data: "AAAA" } }), 201);
+    expect(await code(call("POST", `/v1/nameplate/${n}/hub`, { key: h.R, body: { data: "AAAA" } }))).toEqual([404, "not_found"]);
+  });
+
+  it("checks the hub's `to`", async () => {
+    const h = await newBox();
+    const n = await plate(h);
+    for (const to of ["", "xyz", hex(8).toUpperCase(), hex(9), 5, {}]) {
+      expect(await code(call("POST", `/v1/nameplate/${n}/hub`, { key: h.R, body: { data: "AAAA", to } }))).toEqual([400, "bad_request"]);
+    }
+  });
+
+  it("limits a joiner's calls per address per minute, so nameplates can't be scanned", async () => {
+    // PLATE is 60 a minute in the tests
+    for (let i = 0; i < 60; i++) expect((await code(call("GET", `/v1/nameplate/${1 + i}/joiner`, { ip: "198.51.100.30" })))[0]).not.toBe(429);
+    expect(await code(call("GET", `/v1/nameplate/1/joiner`, { ip: "198.51.100.30" }))).toEqual([429, "rate_limited"]);
+    expect((await code(call("GET", `/v1/nameplate/1/joiner`, { ip: "198.51.100.31" })))[0]).not.toBe(429);
+  });
+
+  it("counts an IPv6 joiner by its /64", async () => {
+    for (let i = 0; i < 20; i++) {
+      const ip = `2001:db8:5:6::${(i + 1).toString(16)}`;
+      expect((await code(call("POST", `/v1/nameplate/${100 + i}/joiner`, { body: { data: "AAAA" }, ip })))[0]).not.toBe(429);
+    }
+    expect(await code(call("POST", `/v1/nameplate/120/joiner`, { body: { data: "AAAA" }, ip: "2001:db8:5:6:ffff::1" }))).toEqual([
+      429,
+      "rate_limited",
+    ]);
+    expect((await code(call("POST", `/v1/nameplate/120/joiner`, { body: { data: "AAAA" }, ip: "2001:db8:5:7::1" })))[0]).not.toBe(429);
   });
 });

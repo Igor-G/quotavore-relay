@@ -15,12 +15,19 @@ export const LIMITS = {
   machineItems: 200,
   /** per box */
   boxMachines: 32,
-  boxBytes: 16 * MiB,
-  /** one sealed receipt, decoded, and how many a machine keeps */
+  /** everything a box stores for its machines and the hub: waiting batches, receipts and invite
+   * requests with their replies. A machine whose batch doesn't fit keeps it and tries later. */
+  boxBytes: 4 * MiB,
+  /** a box's whole database, indexes included: past this, nothing new is written */
+  boxDbBytes: 8 * MiB,
+  /** writes per box per hour (sends, confirmations, receipts, machine changes, invite requests) */
+  boxWritesPerHour: 2000,
+  /** one sealed receipt, decoded; how many a machine keeps; how many a box holds in all */
   receiptBytes: 16 * KiB,
   receiptsKept: 64,
+  boxReceipts: 512,
   /** one GET /in page, decoded */
-  pageBytes: 4 * MiB,
+  pageBytes: 2 * MiB,
   /** items and receipts older than this are deleted */
   expiryMs: 7 * DAY,
   /** a box whose hub hasn't called for this long deletes itself */
@@ -31,11 +38,20 @@ export const LIMITS = {
   sockets: 4,
   nameplateMs: 10 * MINUTE,
   nameplateBytes: 4 * KiB,
-  nameplateMsgsPerSide: 2,
+  /** messages on a nameplate: the hub's in all, the joiners' in all, and each joining address's.
+   * A joiner needs two (its SPAKE2 message and its hello), so a stranger posting first can't use
+   * up the real joiner's turn. */
+  nameplateHubMsgs: 8,
+  nameplateJoinerMsgs: 8,
+  nameplateMsgsPerJoiner: 2,
   nameplatesPerBox: 2,
-  /** per IP address, per hour */
+  /** per address (an IPv4 address, or an IPv6 /64), per hour */
   boxesPerHour: 10,
   joinsPerHour: 20,
+  /** new boxes per hour from everyone together, and boxes alive at once (both can be changed
+   * with the BOXES_PER_HOUR and MAX_BOXES variables in wrangler.toml) */
+  boxesPerHourAll: 60,
+  maxBoxes: 600,
   /** a machine joining with an invite: one sealed request, the hub's sealed reply */
   enrollBytes: 4 * KiB,
   enrollReplyBytes: 16 * KiB,
@@ -56,6 +72,7 @@ const CODES: Record<number, string> = {
   404: "not_found",
   409: "conflict",
   413: "too_large",
+  415: "json_only",
   429: "rate_limited",
   507: "full",
 };
@@ -135,8 +152,12 @@ export function b64len(s: unknown): number | null {
 /** The longest base64 text for `n` decoded bytes. */
 export const b64max = (n: number) => 4 * Math.ceil(n / 3);
 
-/** Reads a JSON object body of at most `max` bytes without buffering more than that. */
+/** Reads a JSON object body of at most `max` bytes without buffering more than that. The body must
+ * say it's JSON: a browser can't send that to another site without asking first (CORS), and the
+ * relay never says yes, so a web page can't make its visitors' browsers call the relay. */
 export async function readJson(req: Request, max: number): Promise<{ v: Record<string, unknown> } | { s: number }> {
+  const type = (req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (type !== "application/json") return { s: 415 };
   const declared = req.headers.get("content-length");
   if (declared !== null && Number(declared) > max) return { s: 413 };
   if (!req.body) return { s: 400 };
@@ -166,4 +187,20 @@ export async function readJson(req: Request, max: number): Promise<{ v: Record<s
   } catch {
     return { s: 400 };
   }
+}
+
+/**
+ * Who is calling, for per-address limits: an IPv4 address as it is, an IPv6 address by its /64
+ * (one home or server gets a whole /64, so single IPv6 addresses cost an attacker nothing).
+ */
+export function addressBucket(ip: string | null): string {
+  if (!ip) return "unknown";
+  if (!ip.includes(":")) return ip;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (mapped) return mapped[1];
+  const [head, tail] = ip.toLowerCase().split("::", 2) as [string, string | undefined];
+  const a = head ? head.split(":") : [];
+  const b = tail ? tail.split(":") : [];
+  const groups = tail === undefined ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b];
+  return groups.slice(0, 4).map((g) => (g || "0").replace(/^0+(?=.)/, "")).join(":") + "::/64";
 }

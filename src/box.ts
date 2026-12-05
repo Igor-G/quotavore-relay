@@ -6,6 +6,9 @@ type Receipt = { seq: number; data: string };
 type Item = { seq: number; machine: string; data: string };
 type Enroll = { id: string; data: string; reply: string | null; ts: number };
 
+/** Thrown inside a transaction to undo it when the box is full. */
+class Full extends Error {}
+
 /** Added after the first boxes were made: created on first use in those. */
 const ENROLL_TABLE =
   "CREATE TABLE IF NOT EXISTS enrolls (id TEXT PRIMARY KEY, data TEXT NOT NULL, reply TEXT, ts INTEGER NOT NULL)";
@@ -34,6 +37,11 @@ export class Box extends DurableObject<Cloudflare.Env> {
   private sql: SqlStorage;
   private live: boolean | undefined;
   private alarmSet = false;
+  /** writes in the current hour, counted in memory: counting them in storage would be a write too */
+  private writes = 0;
+  private writesFrom = 0;
+  /** LIMITS.boxDbBytes; a field so tests can lower it */
+  private maxDb: number = LIMITS.boxDbBytes;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -74,12 +82,13 @@ export class Box extends DurableObject<Cloudflare.Env> {
     const bad = this.hubAuth(readHash);
     if (bad) return { s: bad };
     if (this.roleTaken(sendHash, "send", id)) return { s: 409 };
+    if (!this.spend()) return { s: 429 };
     const known = this.sql.exec("SELECT 1 FROM machines WHERE id = ?", id).toArray().length > 0;
     if (known) {
       this.sql.exec("UPDATE machines SET send_hash = ? WHERE id = ?", sendHash, id);
     } else {
       const n = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM machines").one().n;
-      if (n >= LIMITS.boxMachines) return { s: 507 };
+      if (n >= LIMITS.boxMachines || this.dbFull()) return { s: 507 };
       this.sql.exec("INSERT INTO machines (id, send_hash) VALUES (?, ?)", id, sendHash);
     }
     return { s: 204 };
@@ -88,6 +97,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
   async deleteMachine(readHash: string, id: string): Promise<Out> {
     const bad = this.hubAuth(readHash);
     if (bad) return { s: bad };
+    if (!this.spend()) return { s: 429 };
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM items WHERE machine = ?", id);
       this.sql.exec("DELETE FROM receipts WHERE machine = ?", id);
@@ -122,28 +132,39 @@ export class Box extends DurableObject<Cloudflare.Env> {
   async done(readHash: string, upto: number, receipts: Record<string, string>): Promise<Out> {
     const bad = this.hubAuth(readHash);
     if (bad) return { s: bad };
+    if (!this.spend()) return { s: 429 };
     const now = Date.now();
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec("DELETE FROM items WHERE seq <= ?", upto);
-      this.recount();
-      for (const [machine, data] of Object.entries(receipts)) {
-        // a machine revoked meanwhile gets nothing
-        if (this.sql.exec("SELECT 1 FROM machines WHERE id = ?", machine).toArray().length === 0) continue;
-        this.sql.exec(
-          "INSERT INTO receipts (seq, machine, data, ts) VALUES (?, ?, ?, ?)",
-          this.next(),
-          machine,
-          data,
-          now,
-        );
-        this.sql.exec(
-          "DELETE FROM receipts WHERE machine = ? AND seq NOT IN (SELECT seq FROM receipts WHERE machine = ? ORDER BY seq DESC LIMIT ?)",
-          machine,
-          machine,
-          LIMITS.receiptsKept,
-        );
-      }
-    });
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.deleteItems("seq <= ?", upto);
+        const named = Object.entries(receipts);
+        if (named.length === 0) return;
+        // receipts take room too: within the box's budget, and a few hundred at most
+        const size = named.reduce((t, [, d]) => t + d.length, 0);
+        const held = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM receipts").one().n;
+        if (this.dbFull() || this.used() + size > LIMITS.boxBytes || held + named.length > LIMITS.boxReceipts) throw new Full();
+        for (const [machine, data] of named) {
+          // a machine revoked meanwhile gets nothing
+          if (this.sql.exec("SELECT 1 FROM machines WHERE id = ?", machine).toArray().length === 0) continue;
+          this.sql.exec(
+            "INSERT INTO receipts (seq, machine, data, ts) VALUES (?, ?, ?, ?)",
+            this.next(),
+            machine,
+            data,
+            now,
+          );
+          this.sql.exec(
+            "DELETE FROM receipts WHERE machine = ? AND seq NOT IN (SELECT seq FROM receipts WHERE machine = ? ORDER BY seq DESC LIMIT ?)",
+            machine,
+            machine,
+            LIMITS.receiptsKept,
+          );
+        }
+      });
+    } catch (e) {
+      if (e instanceof Full) return { s: 507 };
+      throw e;
+    }
     await this.ensureAlarm();
     return { s: 204 };
   }
@@ -189,8 +210,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
     const m = this.machine(id, sendHash);
     if (typeof m === "number") return { s: m };
     if (m.q_items + 1 > LIMITS.machineItems || m.q_bytes + size > LIMITS.machineBytes) return { s: 507 };
-    const total = this.sql.exec<{ t: number }>("SELECT COALESCE(SUM(q_bytes), 0) AS t FROM machines").one().t;
-    if (total + size > LIMITS.boxBytes) return { s: 507 };
+    if (this.dbFull() || this.used() + size > LIMITS.boxBytes) return { s: 507 };
+    if (!this.spend()) return { s: 429 };
     let seq = 0;
     this.ctx.storage.transactionSync(() => {
       seq = this.next();
@@ -218,6 +239,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
   async ack(id: string, sendHash: string, upto: number): Promise<Out> {
     const m = this.machine(id, sendHash);
     if (typeof m === "number") return { s: m };
+    if (!this.spend()) return { s: 429 };
     this.sql.exec("DELETE FROM receipts WHERE machine = ? AND seq <= ?", id, upto);
     return { s: 204 };
   }
@@ -235,6 +257,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
     // one key, one role: an invite key that is also the read key or a machine's send key would
     // give every invite holder that role too
     if (enrollHash !== null && this.roleTaken(enrollHash, "enroll")) return { s: 409 };
+    if (!this.spend()) return { s: 429 };
     this.enrollTable();
     this.ctx.storage.transactionSync(() => {
       const old = this.get("enroll");
@@ -265,6 +288,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
     const r = this.sql.exec<Enroll>("SELECT * FROM enrolls WHERE id = ?", id).toArray()[0];
     if (!r) return { s: 404 };
     if (r.reply !== null) return { s: 409 };
+    if (this.dbFull() || this.used() + data.length > LIMITS.boxBytes) return { s: 507 };
+    if (!this.spend()) return { s: 429 };
     this.sql.exec("UPDATE enrolls SET reply = ? WHERE id = ?", data, id);
     return { s: 204 };
   }
@@ -279,6 +304,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
       .exec<{ all: number; waiting: number }>("SELECT COUNT(*) AS \"all\", COALESCE(SUM(reply IS NULL), 0) AS waiting FROM enrolls")
       .one();
     if (c.waiting >= LIMITS.enrollPending || c.all >= LIMITS.enrollKept) return { s: 507 };
+    if (this.dbFull() || this.used() + data.length > LIMITS.boxBytes) return { s: 507 };
+    if (!this.spend()) return { s: 429 };
     const now = Date.now();
     this.sql.exec("INSERT INTO enrolls (id, data, ts) VALUES (?, ?, ?)", id, data, now);
     // gone within the hour, even in a box nobody calls: wake up then, not just at the daily alarm
@@ -313,9 +340,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
     }
     const cut = now - LIMITS.expiryMs;
     this.ctx.storage.transactionSync(() => {
-      this.sql.exec("DELETE FROM items WHERE ts < ?", cut);
+      this.deleteItems("ts < ?", cut);
       this.sql.exec("DELETE FROM receipts WHERE ts < ?", cut);
-      this.recount();
     });
     this.enrollPurge();
     await this.ctx.storage.setAlarm(now + DAY);
@@ -400,12 +426,50 @@ export class Box extends DurableObject<Cloudflare.Env> {
     return this.sql.exec<Receipt>("SELECT seq, data FROM receipts WHERE machine = ? ORDER BY seq", id).toArray();
   }
 
-  private recount(): void {
-    this.sql.exec(
-      `UPDATE machines SET
-         q_bytes = (SELECT COALESCE(SUM(size), 0) FROM items WHERE items.machine = machines.id),
-         q_items = (SELECT COUNT(*) FROM items WHERE items.machine = machines.id)`,
-    );
+  /** Deletes the items matching `where`, and recounts the queues of only the machines that had
+   * some (so deleting nothing writes nothing). */
+  private deleteItems(where: string, arg: number): void {
+    const hit = this.sql.exec<{ machine: string }>(`SELECT DISTINCT machine FROM items WHERE ${where}`, arg).toArray();
+    if (hit.length === 0) return;
+    this.sql.exec(`DELETE FROM items WHERE ${where}`, arg);
+    for (const { machine } of hit) {
+      this.sql.exec(
+        `UPDATE machines SET
+           q_bytes = (SELECT COALESCE(SUM(size), 0) FROM items WHERE machine = ?1),
+           q_items = (SELECT COUNT(*) FROM items WHERE machine = ?1)
+         WHERE id = ?1`,
+        machine,
+      );
+    }
+  }
+
+  /** What the box holds against its budget: waiting batches, receipts, invite requests and replies. */
+  private used(): number {
+    this.enrollTable();
+    return this.sql
+      .exec<{ n: number }>(
+        `SELECT (SELECT COALESCE(SUM(q_bytes), 0) FROM machines)
+              + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM receipts)
+              + (SELECT COALESCE(SUM(LENGTH(data) + COALESCE(LENGTH(reply), 0)), 0) FROM enrolls) AS n`,
+      )
+      .one().n;
+  }
+
+  /** The database itself, indexes and all, has reached its ceiling. */
+  private dbFull(): boolean {
+    return this.ctx.storage.sql.databaseSize > this.maxDb;
+  }
+
+  /** Counts one write against the box's hourly allowance. False once it's used up. */
+  private spend(): boolean {
+    const now = Date.now();
+    if (now - this.writesFrom >= LIMITS.hourMs) {
+      this.writesFrom = now;
+      this.writes = 0;
+    }
+    if (this.writes >= LIMITS.boxWritesPerHour) return false;
+    this.writes++;
+    return true;
   }
 
   private waiting(): number {
@@ -439,9 +503,12 @@ export class Box extends DurableObject<Cloudflare.Env> {
         // already closing
       }
     }
+    const was = this.exists();
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.live = false;
     this.alarmSet = false;
+    // one fewer box alive: room for a new one
+    if (was) await this.env.CENSUS.get(this.env.CENSUS.idFromName("all")).release();
   }
 }

@@ -2,11 +2,13 @@
 // before it wakes a Durable Object, so malformed or oversized requests cost almost nothing.
 
 import { Box } from "./box";
+import { Census } from "./census";
 import { Limiter } from "./limiter";
 import { Nameplates, type Side } from "./nameplates";
 import {
   KiB,
   LIMITS,
+  addressBucket,
   b64len,
   b64max,
   bearer,
@@ -25,7 +27,7 @@ import {
   type Out,
 } from "./util";
 
-export { Box, Limiter, Nameplates };
+export { Box, Census, Limiter, Nameplates };
 
 declare global {
   namespace Cloudflare {
@@ -33,6 +35,14 @@ declare global {
       BOX: DurableObjectNamespace<Box>;
       NAMEPLATES: DurableObjectNamespace<Nameplates>;
       LIMITER: DurableObjectNamespace<Limiter>;
+      CENSUS: DurableObjectNamespace<Census>;
+      /** per address, every /v1 request (Workers rate limiting: counted in memory, no storage) */
+      RATE?: RateLimit;
+      /** per address, a joiner's nameplate calls (they need no key) */
+      PLATE?: RateLimit;
+      /** overrides LIMITS.boxesPerHourAll and LIMITS.maxBoxes */
+      BOXES_PER_HOUR?: string;
+      MAX_BOXES?: string;
     }
     interface GlobalProps {
       mainModule: typeof import("./index");
@@ -72,6 +82,8 @@ async function route(req: Request, env: Env): Promise<Response> {
     });
   }
   if (p[0] !== "v1") return err(404);
+  // before anything wakes a Durable Object: a cheap per-address cap on everything
+  if (!(await rated(env.RATE, req))) return err(429);
   if (p.length === 1 && m === "GET") return json({ relay: "tokenhog", v: 1 });
 
   if (p[1] === "box") {
@@ -166,20 +178,26 @@ async function route(req: Request, env: Env): Promise<Response> {
       const key = bearer(req);
       if (!key) return err(401);
       rh = await sha256hex(key);
+    } else if (!(await rated(env.PLATE, req))) {
+      // a joiner needs no key: its calls are limited per address, so nameplates can't be scanned
+      return err(429);
     }
+    const caller = await sha256hex(`caller:${addressBucket(req.headers.get("cf-connecting-ip"))}`);
     if (m === "GET") {
       const after = count(url.searchParams.get("after") ?? "0");
       if (after === null) return err(400);
-      return respond(await np.read(n, side, rh, after));
+      return respond(await np.read(n, side, rh, after, caller));
     }
     const body = await readJson(req, BODY.nameplate);
     if ("s" in body) return err(body.s);
     const size = b64len(body.v.data);
     if (size === null) return err(400);
     if (size > LIMITS.nameplateBytes) return err(413);
-    // a joiner needs no key, so its attempts are limited per address instead
+    // the hub may address one joiner (the tag it saw as `from`)
+    const to = side === "hub" && body.v.to !== undefined ? body.v.to : null;
+    if (to !== null && !isMachine(to)) return err(400);
     if (side === "joiner" && !(await limit(req, env, "join", LIMITS.joinsPerHour))) return err(429);
-    return respond(await np.post(n, side, rh, body.v.data as string));
+    return respond(await np.post(n, side, rh, body.v.data as string, caller, to));
   }
 
   return err(404);
@@ -190,10 +208,16 @@ async function createBox(req: Request, env: Env): Promise<Response> {
   if ("s" in body) return err(body.s);
   if (!isKey(body.v.read_hash)) return err(400);
   if (!(await limit(req, env, "box", LIMITS.boxesPerHour))) return err(429);
+  // and from everyone together, so changing addresses doesn't help
+  const all = setting(env.BOXES_PER_HOUR, LIMITS.boxesPerHourAll);
+  if (!(await env.LIMITER.get(env.LIMITER.idFromName("box:*")).hit(all, LIMITS.hourMs))) return err(429);
+  const census = env.CENSUS.get(env.CENSUS.idFromName("all"));
+  if (!(await census.reserve(setting(env.MAX_BOXES, LIMITS.maxBoxes)))) return err(507);
   for (let tries = 0; tries < 3; tries++) {
     const box = randomHex(16);
     if (await env.BOX.get(env.BOX.idFromName(box)).init(body.v.read_hash)) return json({ box }, 201);
   }
+  await census.release();
   return json({ error: "internal" }, 500);
 }
 
@@ -259,9 +283,22 @@ async function done(req: Request, rh: string, stub: () => DurableObjectStub<Box>
   return respond(await stub().done(rh, upto, receipts));
 }
 
-/** One use of a per-address allowance. The address is hashed before it names anything. */
+/** One use of a per-address allowance (an IPv6 address counts by its /64). The address is hashed
+ * before it names anything. */
 async function limit(req: Request, env: Env, what: string, perHour: number): Promise<boolean> {
-  const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
-  const id = env.LIMITER.idFromName(await sha256hex(`${what}:${ip}`));
+  const id = env.LIMITER.idFromName(await sha256hex(`${what}:${addressBucket(req.headers.get("cf-connecting-ip"))}`));
   return env.LIMITER.get(id).hit(perHour, LIMITS.hourMs);
+}
+
+/** A Workers rate limit, per address. Without the binding (a relay set up without it), no limit. */
+async function rated(rl: RateLimit | undefined, req: Request): Promise<boolean> {
+  if (!rl) return true;
+  const key = await sha256hex(`rate:${addressBucket(req.headers.get("cf-connecting-ip"))}`);
+  return (await rl.limit({ key })).success;
+}
+
+/** A positive whole number from a wrangler.toml variable, or the default. */
+function setting(v: string | undefined, def: number): number {
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n > 0 ? n : def;
 }

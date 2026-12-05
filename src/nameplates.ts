@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { LIMITS, same, type Out } from "./util";
+import { LIMITS, same, sha256hex, type Out } from "./util";
 
 export type Side = "hub" | "joiner";
 type Plate = { n: number; box: string; read_hash: string; created: number; last_i: number };
@@ -9,7 +9,12 @@ type Plate = { n: number; box: string; read_hash: string; created: number; last_
  * holds all of them: they are few, small and live for ten minutes.
  *
  * The messages are SPAKE2 messages and then data sealed with the key both sides agreed on, so the
- * relay sees only random-looking bytes. Each side may post twice; after that the nameplate is spent.
+ * relay sees only random-looking bytes.
+ *
+ * Anyone may post on the joiner side, so a stranger can post first. To keep that from spoiling the
+ * real joiner's turn, each joining address gets its own two messages, and the hub sees which
+ * address (as an opaque tag, `from`) sent each one. The hub can answer one joiner only (`to`): a
+ * joiner reads the hub's messages addressed to it and those addressed to no one.
  */
 export class Nameplates extends DurableObject<Cloudflare.Env> {
   private sql: SqlStorage;
@@ -24,6 +29,10 @@ export class Nameplates extends DurableObject<Cloudflare.Env> {
       n INTEGER NOT NULL, i INTEGER NOT NULL, side TEXT NOT NULL, data TEXT NOT NULL,
       PRIMARY KEY (n, i))`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS plates_box ON plates (box, created)");
+    // added later: who sent a joiner message, and who a hub message is for
+    const cols = this.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('msgs')").toArray().map((c) => c.name);
+    if (!cols.includes("src")) this.sql.exec("ALTER TABLE msgs ADD COLUMN src TEXT");
+    if (!cols.includes("dest")) this.sql.exec("ALTER TABLE msgs ADD COLUMN dest TEXT");
   }
 
   /** A new nameplate for a box whose read key the Worker has already checked. */
@@ -38,27 +47,60 @@ export class Nameplates extends DurableObject<Cloudflare.Env> {
     return { s: 201, b: { nameplate: n } };
   }
 
-  async post(n: number, side: Side, readHash: string | null, data: string): Promise<Out<{ i: number }>> {
+  /**
+   * One message. A joiner's `caller` is its hashed address; the hub's `to` is a joiner's tag, or
+   * null for every joiner.
+   */
+  async post(n: number, side: Side, readHash: string | null, data: string, caller: string, to: string | null = null): Promise<Out<{ i: number }>> {
     const p = this.plate(n, side, readHash);
     if (typeof p === "number") return { s: p };
-    const sent = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM msgs WHERE n = ? AND side = ?", n, side).one().c;
-    if (sent >= LIMITS.nameplateMsgsPerSide) return { s: 404 };
+    const src = side === "joiner" ? await this.tag(p, caller) : null;
+    const count = (where: string, ...args: SqlStorageValue[]) =>
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM msgs WHERE n = ? AND ${where}`, n, ...args).one().c;
+    if (side === "hub" && count("side = 'hub'") >= LIMITS.nameplateHubMsgs) return { s: 404 };
+    if (side === "joiner" && (count("side = 'joiner'") >= LIMITS.nameplateJoinerMsgs || count("src = ?", src) >= LIMITS.nameplateMsgsPerJoiner)) {
+      return { s: 404 };
+    }
     const i = p.last_i + 1;
     this.ctx.storage.transactionSync(() => {
-      this.sql.exec("INSERT INTO msgs (n, i, side, data) VALUES (?, ?, ?, ?)", n, i, side, data);
+      this.sql.exec("INSERT INTO msgs (n, i, side, data, src, dest) VALUES (?, ?, ?, ?, ?, ?)", n, i, side, data, src, side === "hub" ? to : null);
       this.sql.exec("UPDATE plates SET last_i = ? WHERE n = ?", i, n);
     });
     return { s: 201, b: { i } };
   }
 
-  /** What the other side posted after `after`. */
-  async read(n: number, side: Side, readHash: string | null, after: number): Promise<Out<{ msgs: { i: number; data: string }[] }>> {
+  /** What the other side posted after `after`: for the hub, with each joiner's tag (`from`); for
+   * a joiner, the hub's messages to it and to everyone. */
+  async read(n: number, side: Side, readHash: string | null, after: number, caller: string): Promise<Out<{ msgs: { i: number; data: string; from?: string }[] }>> {
     const p = this.plate(n, side, readHash);
     if (typeof p === "number") return { s: p };
+    if (side === "hub") {
+      const msgs = this.sql
+        .exec<{ i: number; data: string; from: string | null }>(
+          "SELECT i, data, src AS \"from\" FROM msgs WHERE n = ? AND side = 'joiner' AND i > ? ORDER BY i",
+          n,
+          after,
+        )
+        .toArray()
+        .map(({ i, data, from }) => (from === null ? { i, data } : { i, data, from }));
+      return { s: 200, b: { msgs } };
+    }
+    const src = await this.tag(p, caller);
     const msgs = this.sql
-      .exec<{ i: number; data: string }>("SELECT i, data FROM msgs WHERE n = ? AND side <> ? AND i > ? ORDER BY i", n, side, after)
+      .exec<{ i: number; data: string }>(
+        "SELECT i, data FROM msgs WHERE n = ? AND side = 'hub' AND i > ? AND (dest IS NULL OR dest = ?) ORDER BY i",
+        n,
+        after,
+        src,
+      )
       .toArray();
     return { s: 200, b: { msgs } };
+  }
+
+  /** A joiner's tag on one nameplate: 64 bits of a hash of its address, different on every
+   * nameplate, so tags can't be followed across pairings. */
+  private async tag(p: Plate, caller: string): Promise<string> {
+    return (await sha256hex(`${p.n}:${p.created}:${caller}`)).slice(0, 16);
   }
 
   async remove(n: number, readHash: string): Promise<Out> {

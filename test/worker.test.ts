@@ -1,4 +1,7 @@
+import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { addressBucket } from "../src/util";
 import { addMachine, call, code, hash, hex, newBox, ok } from "./helpers";
 
 describe("front door", () => {
@@ -42,8 +45,12 @@ describe("front door", () => {
       400,
       "bad_request",
     ]);
-    expect(await code(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, raw: "{not json" }))).toEqual([400, "bad_request"]);
-    expect(await code(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, raw: "[]" }))).toEqual([400, "bad_request"]);
+    const asJson = { "content-type": "application/json" };
+    expect(await code(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, raw: "{not json", headers: asJson }))).toEqual([
+      400,
+      "bad_request",
+    ]);
+    expect(await code(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, raw: "[]", headers: asJson }))).toEqual([400, "bad_request"]);
     expect(await code(call("GET", `/v1/box/${h.box}/in?after=x`, { key: h.R }))).toEqual([400, "bad_request"]);
     expect(await code(call("GET", `/v1/box/${h.box}/in?after=-1`, { key: h.R }))).toEqual([400, "bad_request"]);
     expect(await code(call("POST", `/v1/box/${h.box}/in`, { key: m.S, machine: m.mid, body: { data: "a=b=" } }))).toEqual([
@@ -90,7 +97,11 @@ describe("front door", () => {
     const h = await newBox();
     const m = await addMachine(h);
     const big = "x".repeat(2 * 1024 * 1024);
-    expect(await code(call("POST", `/v1/box/${h.box}/in`, { key: m.S, machine: m.mid, raw: big }))).toEqual([413, "too_large"]);
+    const asJson = { "content-type": "application/json" };
+    expect(await code(call("POST", `/v1/box/${h.box}/in`, { key: m.S, machine: m.mid, raw: big, headers: asJson }))).toEqual([
+      413,
+      "too_large",
+    ]);
 
     // no content-length: a stream that keeps going
     let sent = 0;
@@ -101,7 +112,78 @@ describe("front door", () => {
         c.enqueue(new Uint8Array(64 * 1024).fill(32));
       },
     });
-    const res = await call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, raw: stream, headers: {} });
+    const res = await call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, raw: stream, headers: asJson });
     expect(res.status).toBe(413);
+  });
+
+  it("takes JSON bodies only when they say so, so web pages can't call it", async () => {
+    const h = await newBox();
+    const body = JSON.stringify({ send_hash: await hash(hex(32)) });
+    for (const type of [undefined, "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"]) {
+      const headers: Record<string, string> = type ? { "content-type": type } : {};
+      expect(await code(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, raw: body, headers }))).toEqual([415, "json_only"]);
+    }
+    await ok(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, raw: body, headers: { "content-type": "application/json; charset=utf-8" } }), 204);
+    expect(await code(call("POST", "/v1/box", { raw: JSON.stringify({ read_hash: await hash(hex(32)) }), headers: { "content-type": "text/plain" } }))).toEqual([
+      415,
+      "json_only",
+    ]);
+  });
+
+  it("counts IPv6 callers by their /64", async () => {
+    expect(addressBucket("203.0.113.5")).toBe("203.0.113.5");
+    expect(addressBucket(null)).toBe("unknown");
+    expect(addressBucket("::ffff:203.0.113.5")).toBe("203.0.113.5");
+    const same = ["2001:db8:1:2::1", "2001:0db8:0001:0002:ffff:ffff:ffff:ffff", "2001:DB8:1:2:3::", "2001:db8:1:2:0:0:0:9"];
+    expect(new Set(same.map(addressBucket))).toEqual(new Set(["2001:db8:1:2::/64"]));
+    expect(addressBucket("2001:db8:1:3::1")).toBe("2001:db8:1:3::/64");
+    expect(addressBucket("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(addressBucket("::1")).toBe("0:0:0:0::/64");
+
+    for (let i = 0; i < 10; i++) await newBox(`2001:db8:77:1::${(i + 1).toString(16)}`);
+    expect(await code(call("POST", "/v1/box", { body: { read_hash: await hash(hex(32)) }, ip: "2001:db8:77:1:abcd::9" }))).toEqual([
+      429,
+      "rate_limited",
+    ]);
+    await newBox("2001:db8:77:2::1");
+  });
+
+  it("caps new boxes from everyone together, and boxes alive at once", async () => {
+    const census = env.CENSUS.get(env.CENSUS.idFromName("all"));
+    const before = await census.count();
+    const h = await newBox();
+    expect(await census.count()).toBe(before + 1);
+    await ok(call("DELETE", `/v1/box/${h.box}`, { key: h.R }), 204);
+    expect(await census.count()).toBe(before);
+
+    // the tests' caps are 100000 (vitest.config.ts): fill them, check, and put them back
+    const all = env.LIMITER.get(env.LIMITER.idFromName("box:*"));
+    const used = await runInDurableObject(all, (_, state) => state.storage.get<number>("used"));
+    await runInDurableObject(all, async (_, state) => {
+      await state.storage.put({ start: Date.now(), used: 100000 });
+    });
+    try {
+      expect(await code(call("POST", "/v1/box", { body: { read_hash: await hash(hex(32)) }, ip: "192.0.2.200" }))).toEqual([
+        429,
+        "rate_limited",
+      ]);
+    } finally {
+      await runInDurableObject(all, async (_, state) => {
+        await state.storage.put("used", used ?? 0);
+      });
+    }
+
+    const n = await census.count();
+    await runInDurableObject(census, async (_, state) => {
+      await state.storage.put("n", 100000);
+    });
+    try {
+      expect(await code(call("POST", "/v1/box", { body: { read_hash: await hash(hex(32)) }, ip: "192.0.2.201" }))).toEqual([507, "full"]);
+    } finally {
+      await runInDurableObject(census, async (_, state) => {
+        await state.storage.put("n", n);
+      });
+    }
+    await newBox("192.0.2.202");
   });
 });
