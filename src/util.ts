@@ -89,10 +89,13 @@ export const LIMITS = {
   nameplateMsgsPerAddress: 4,
   nameplatesPerBox: 2,
   /** per address (an IPv4 address, or an IPv6 /48): new boxes a day, joiner messages an hour,
-   * and nameplate calls of any kind a day */
+   * and nameplate calls of any kind a day. Nameplates share 15% of the budget's requests
+   * (12,000), so one address may use 5% of that: blocking pairing for a day takes 20 addresses.
+   * A code left open its ten minutes costs a hub about 100 calls (300 before 0.8.2), a joiner's
+   * attempt at most about 65. */
   boxesPerDay: 3,
   joinsPerHour: 20,
-  nameplateCallsPerDay: 1_500,
+  nameplateCallsPerDay: 600,
   /** new boxes per hour from everyone together, and boxes alive at once (both can be changed
    * with the BOXES_PER_HOUR and MAX_BOXES variables in wrangler.toml) */
   boxesPerHourAll: 60,

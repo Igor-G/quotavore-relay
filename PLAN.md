@@ -209,7 +209,7 @@ guess per attempt, like anyone else; this is how magic-wormhole does it.
 - A box holds at most 2 live nameplates; creating a third deletes the oldest. An alarm deletes an
   expired nameplate and its messages within a minute.
 - Per address: 20 joiner messages an hour (counted only on live nameplates, `429` with `until`),
-  1,500 nameplate calls a day (`429` until midnight UTC), and 60 calls a minute on any nameplate
+  600 nameplate calls a day (`429` until midnight UTC), and 60 calls a minute on any nameplate
   route, `DELETE` included, so nameplates can't be scanned.
 - Nameplates draw from their own share of the budget (`429 busy` when it's spent).
 - **The exchange:**

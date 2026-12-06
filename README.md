@@ -55,7 +55,7 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 | Invites | 4 KiB a request; per box 8 waiting and 16 kept, each kept an hour. Only invite holders can leave one |
 | New boxes | a proof of work (28 bits); 3 a day per address, 60 an hour from everyone, 1,500 alive at once |
 | Every call | 120 a minute per address |
-| Pairing | a nameplate lives 10 minutes; a box makes at most 20 a day and holds 2 at a time; 32 joiner and 64 hub messages per nameplate, 2 per joiner and 4 per address; 20 joiner messages an hour and 1,500 nameplate calls a day per address; 60 nameplate calls a minute per address on either side |
+| Pairing | a nameplate lives 10 minutes; a box makes at most 20 a day and holds 2 at a time; 32 joiner and 64 hub messages per nameplate, 2 per joiner and 4 per address; 20 joiner messages an hour and 600 nameplate calls a day per address; 60 nameplate calls a minute per address on either side |
 
 "Per address" means an IPv4 address or an IPv6 /48 (a tunnel broker hands out whole /48s for free).
 JSON bodies must be sent as `application/json` (`415` otherwise), so a web page can't make its
@@ -135,15 +135,18 @@ So that no one can use the allowance up for everyone:
   `404` without waking any Durable Object.
 - **Proof of work for new boxes.** `GET /v1` gives the difficulty and the day; making a box takes
   about 2^28 SHA-256 hashes (several seconds on one core), checked before any counter is touched. With 3
-  boxes a day per address, 60 an hour in all and 1,500 alive, the storage can't be filled.
+  boxes a day per address, 60 an hour in all and 1,500 alive, the storage can't be filled. The
+  1,500 places can be taken, though: by someone with about 500 addresses who keeps the boxes in
+  use. New users then get `507` until places free up (`MAX_BOXES` raises the limit).
 - **Empty boxes go.** A box that has no machine 48 hours after it was made, or hasn't received a
   batch in 14 days, deletes itself and gives its place back.
 - **Remembered refusals.** A `429` with a time to come back is remembered by the Worker, which
   answers the same caller itself until then, without waking the Durable Object.
 
 The worst one address can do in a day is make 3 boxes and use their quotas (1,800 requests, 1,200
-rows written, 120,000 rows read), plus 1,500 nameplate calls. Using up the 20% for new boxes takes
-about 40 boxes, so 14 addresses; the rest of the budget is still there for older boxes.
+rows written, 120,000 rows read), plus 600 nameplate calls. Using up the 20% for new boxes takes
+about 40 boxes, so 14 addresses, and using up the nameplates' share takes 20; the rest of the
+budget is still there for older boxes.
 
 What code can't protect is the **Worker requests** themselves: Cloudflare counts each one before
 any code runs, and the rate limit above (120 a minute per address) is best effort, counted per
