@@ -114,7 +114,8 @@ export class Nameplates extends DurableObject<Cloudflare.Env> {
     this.purge();
     const p = this.sql.exec<Plate>("SELECT * FROM plates WHERE n = ?", n).toArray()[0];
     if (!p) return 404;
-    if (side === "hub" && !same(readHash ?? "", p.read_hash)) return 401;
+    // a wrong hub key looks like no nameplate at all, so the hub side can't tell which exist
+    if (side === "hub" && !same(readHash ?? "", p.read_hash)) return 404;
     return p;
   }
 

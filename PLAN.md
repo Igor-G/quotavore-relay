@@ -22,7 +22,8 @@ held there until the hub collects it. The relay is trusted with availability onl
 - **It can't read or change data.** Everything is sealed end-to-end with the keys from pairing, as today.
 - **It never learns who you are.** There are no accounts, emails or names.
 - **What it can do:** see sizes, timing and IP addresses, and refuse, delay or drop messages.
-  Tokenhog notices a dropped batch, because no receipt comes back, and sends it again.
+  Tokenhog notices a dropped batch, because the hub refuses the batch after it (each batch says
+  where it starts and ends), and sends it again.
 
 The relay is the main path. Direct connections to the hub stay as the fallback: for example when
 the relay refuses (its free daily limits are shared by every user and reset at 00:00 UTC), or is
@@ -119,29 +120,33 @@ This section is the contract between the relay and Tokenhog.
 
 | Call | Key | Body → response |
 |---|---|---|
-| `POST /v1/box` | none, limited per address (10 an hour), from everyone (60 an hour) and in boxes alive (600) | `{"read_hash"}` → 201 `{"box"}`; `507` when the relay holds its maximum of boxes |
+| `POST /v1/box` | none, limited per address (3 a day), from everyone (60 an hour) and in boxes alive (1,500) | `{"read_hash"}` → 201 `{"box"}`; `507` when the relay holds its maximum of boxes |
 | `DELETE /v1/box/{box}` | R | → 204. Deletes everything |
 | `PUT /v1/box/{box}/machines/{machine_id}` | R | `{"send_hash"}` → 204. Registers a machine, or changes its key |
 | `DELETE /v1/box/{box}/machines/{machine_id}` | R | → 204. Revokes it and drops its queued items and receipts |
 | `POST /v1/box/{box}/in` | S | `{"data"}` (sealed batch, ≤ 1 MiB decoded) → 201 `{"seq", "receipts": [{"seq", "data"}]}`. `seq` is the box's own counter |
 | `GET /v1/box/{box}/receipts` | S | → 200 `{"receipts": [{"seq", "data"}]}`. For a machine with nothing to send |
-| `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipts with `seq ≤ upto` |
-| `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 2 MiB per response (always at least one item) |
-| `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and queues the receipts, in one transaction |
+| `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipt if its `seq ≤ upto`. Tokenhog 0.6 doesn't call it: a receipt is replaced by the next |
+| `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 1 MiB per response (always at least one item) |
+| `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and replaces each machine's receipt, in one transaction |
 | `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>, "e": <invite requests waiting>}` on connect and whenever either arrives. It answers the text `ping` with `pong`. It hibernates while idle |
 
 **Limits, checked inside the Durable Object so they hold exactly:**
-- Per machine: 2 MiB of queued items and 200 items. Over that, `507`.
-- Per box: 32 machines; 4 MiB for waiting items, receipts and invite requests with their replies,
-  together; a database of at most 8 MiB, indexes included. Over that, `507`. A `done` whose
+- Per machine: 1 MiB of queued items and 100 items. Over that, `507`.
+- Per box: 32 machines; 2 MiB for waiting items, receipts and invite requests with their replies,
+  together; a database of at most 3 MiB. Over that, `507`. A `done` whose
   receipts don't fit is refused whole: nothing is deleted.
 - Per box, 2,000 writes an hour (sends, `done`, acks, machine and invite changes), counted in
   memory; over that, `429`.
-- Receipts: at most 16 KiB each. A machine keeps its newest 64; a box holds 512 in all. A receipt for
-  a machine that isn't registered is dropped.
+- Receipts: at most 16 KiB each, one per machine: a new one replaces the last in place (one row
+  written). A receipt says everything the hub has from the machine, so only the newest matters. A
+  receipt for a machine that isn't registered is dropped.
+- Sequence numbers come from the clock (microseconds, or one more than the last), so no counter is
+  written per batch. No indexes: a box holds a few dozen rows, and every index entry is another row
+  written on Cloudflare's free plan.
 - Expiry: items and receipts older than 7 days are deleted by an alarm.
 - Abandoned boxes: a box whose hub hasn't called for 90 days deletes itself.
-- Every call from the hub updates "hub last seen" (written at most once an hour).
+- Every call from the hub updates "hub last seen" (written at most once a day).
 - At most 4 WebSockets per box; a new one closes the oldest.
 - The Worker rejects malformed IDs, a missing key and oversized bodies before it wakes a mailbox.
 
@@ -166,8 +171,10 @@ guess per attempt, like anyone else; this is how magic-wormhole does it.
   address. The hub sees which tag sent each message and can answer one joiner with `to`, so a
   stranger's message doesn't spoil the real joiner's exchange. A hub that never sends `to` works as
   before: every joiner sees all its messages.
-- At most 2 messages per joiner tag, 8 from the joiner side in all, and 8 from the hub side. Over
+- At most 2 messages per joiner tag, 32 from the joiner side in all, and 64 from the hub side. Over
   that `404`, as for an expired or deleted nameplate.
+- The hub side is limited per address like the joiner side, and a wrong hub key gets `404` like a
+  nameplate that doesn't exist, so neither side can be used to find live nameplates.
 - A box holds at most 2 live nameplates; creating a third deletes the oldest.
 - The joiner side needs no key, so its calls are limited per address: 20 messages an hour, and 60
   calls (reads and messages) a minute, so nameplates can't be scanned.
@@ -226,8 +233,8 @@ told to. If the socket can't stay open, it polls every 15 minutes.
 most 1 MiB, one batch waiting at a time while the relay is full. Older history stays on that
 machine.
 
-**How often machines send:** every 5 minutes while there's something new, plus once at the end of a
-session.
+**How often machines send:** at most every 30 minutes while there's something new. The hub
+collects at most every 30 minutes, so batches that arrive meanwhile are collected together.
 
 ## How Tokenhog chooses where to send
 
@@ -262,11 +269,15 @@ include hooks, which run commands, this channel must never carry settings themse
 ## Abuse and cost
 
 **Abuse controls:**
-- Creating boxes and joiner messages are limited per address (IPv4, or IPv6 /64), by a small
-  Durable Object per hashed address. Box creation is also capped for everyone together (60 an hour)
-  and in boxes alive (600, counted by one Durable Object), so the account's storage can't be filled.
-- Every call, and a joiner's nameplate calls, are also limited per address with Cloudflare's rate
-  limiting binding (300 and 60 a minute): counted in memory, without storage.
+- Creating boxes (3 a day) and joiner messages are limited per address (IPv4, or IPv6 /48), by a
+  small Durable Object per hashed address. Box creation is also capped for everyone together (60 an
+  hour) and in boxes alive (1,500, counted by one Durable Object), so the account's storage can't be
+  filled. A box that fails to start gives its place back.
+- Every call (per IPv4 or IPv6 /64), and nameplate calls on either side (per IPv4 or IPv6 /48), are
+  also limited per address with Cloudflare's rate limiting binding (300 and 60 a minute): counted in
+  memory, without storage.
+- The relay answers only at its own hostname (no workers.dev or preview address), so a zone
+  rate-limiting rule sees every request.
 - Per box: a byte budget that covers receipts and invite requests too, a database ceiling, and an
   hourly write allowance. Deleting nothing writes nothing.
 - JSON bodies need `Content-Type: application/json`, so a web page can't call the relay through its

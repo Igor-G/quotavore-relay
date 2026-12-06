@@ -1,7 +1,9 @@
 name = "tokenhog-relay"
 main = "src/index.ts"
 compatibility_date = "2026-11-20"
-workers_dev = true
+# only at relay.tokenhog.dev, where the zone's rate-limiting rule applies; no workers.dev address
+workers_dev = false
+preview_urls = false
 
 # The official relay. To run your own, change or remove this line (see README).
 routes = [{ pattern = "relay.tokenhog.dev", custom_domain = true }]
@@ -47,6 +49,6 @@ simple = { limit = 60, period = 60 }
 
 [vars]
 # new boxes per hour from everyone together, and boxes alive at once (each box holds at most
-# 8 MiB, so MAX_BOXES x 8 MiB must fit the account's storage: 5 GB on the free plan)
+# 3 MiB, so MAX_BOXES x 3 MiB must fit the account's storage: 5 GB on the free plan)
 BOXES_PER_HOUR = "60"
-MAX_BOXES = "600"
+MAX_BOXES = "1500"

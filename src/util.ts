@@ -11,29 +11,28 @@ export const LIMITS = {
   /** one sealed batch, decoded */
   itemBytes: MiB,
   /** queued per machine */
-  machineBytes: 2 * MiB,
-  machineItems: 200,
+  machineBytes: MiB,
+  machineItems: 100,
   /** per box */
   boxMachines: 32,
   /** everything a box stores for its machines and the hub: waiting batches, receipts and invite
    * requests with their replies. A machine whose batch doesn't fit keeps it and tries later. */
-  boxBytes: 4 * MiB,
-  /** a box's whole database, indexes included: past this, nothing new is written */
-  boxDbBytes: 8 * MiB,
+  boxBytes: 2 * MiB,
+  /** a box's whole database: past this, nothing new is written. With maxBoxes, this keeps the
+   * relay within the free plan's 5 GB of storage even if every box filled up. */
+  boxDbBytes: 3 * MiB,
   /** writes per box per hour (sends, confirmations, receipts, machine changes, invite requests) */
   boxWritesPerHour: 2000,
-  /** one sealed receipt, decoded; how many a machine keeps; how many a box holds in all */
+  /** one sealed receipt, decoded. A machine has at most one: each new one replaces the last. */
   receiptBytes: 16 * KiB,
-  receiptsKept: 64,
-  boxReceipts: 512,
   /** one GET /in page, decoded */
-  pageBytes: 2 * MiB,
+  pageBytes: MiB,
   /** items and receipts older than this are deleted */
   expiryMs: 7 * DAY,
   /** a box whose hub hasn't called for this long deletes itself */
   abandonMs: 90 * DAY,
   /** "hub last seen" is written at most this often */
-  seenEveryMs: HOUR,
+  seenEveryMs: DAY,
   /** hibernating WebSockets kept per box */
   sockets: 4,
   nameplateMs: 10 * MINUTE,
@@ -41,17 +40,17 @@ export const LIMITS = {
   /** messages on a nameplate: the hub's in all, the joiners' in all, and each joining address's.
    * A joiner needs two (its SPAKE2 message and its hello), so a stranger posting first can't use
    * up the real joiner's turn. */
-  nameplateHubMsgs: 8,
-  nameplateJoinerMsgs: 8,
+  nameplateHubMsgs: 64,
+  nameplateJoinerMsgs: 32,
   nameplateMsgsPerJoiner: 2,
   nameplatesPerBox: 2,
-  /** per address (an IPv4 address, or an IPv6 /64), per hour */
-  boxesPerHour: 10,
+  /** per address (an IPv4 address, or an IPv6 /48): new boxes a day, joining calls an hour */
+  boxesPerDay: 3,
   joinsPerHour: 20,
   /** new boxes per hour from everyone together, and boxes alive at once (both can be changed
    * with the BOXES_PER_HOUR and MAX_BOXES variables in wrangler.toml) */
   boxesPerHourAll: 60,
-  maxBoxes: 600,
+  maxBoxes: 1500,
   /** a machine joining with an invite: one sealed request, the hub's sealed reply */
   enrollBytes: 4 * KiB,
   enrollReplyBytes: 16 * KiB,
@@ -61,6 +60,7 @@ export const LIMITS = {
   enrollKept: 16,
   enrollMs: HOUR,
   hourMs: HOUR,
+  dayMs: DAY,
 } as const;
 
 /** The result of a Durable Object call: an HTTP status and, for 200/201, a JSON body. */
@@ -191,9 +191,10 @@ export async function readJson(req: Request, max: number): Promise<{ v: Record<s
 
 /**
  * Who is calling, for per-address limits: an IPv4 address as it is, an IPv6 address by its /64
- * (one home or server gets a whole /64, so single IPv6 addresses cost an attacker nothing).
+ * (one home or server gets a whole /64, so single IPv6 addresses cost an attacker nothing), or
+ * by its /48 where an allowance is scarce (a tunnel broker hands out whole /48s for free).
  */
-export function addressBucket(ip: string | null): string {
+export function addressBucket(ip: string | null, v6bits: 48 | 64 = 64): string {
   if (!ip) return "unknown";
   if (!ip.includes(":")) return ip;
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
@@ -202,5 +203,5 @@ export function addressBucket(ip: string | null): string {
   const a = head ? head.split(":") : [];
   const b = tail ? tail.split(":") : [];
   const groups = tail === undefined ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b];
-  return groups.slice(0, 4).map((g) => (g || "0").replace(/^0+(?=.)/, "")).join(":") + "::/64";
+  return groups.slice(0, v6bits / 16).map((g) => (g || "0").replace(/^0+(?=.)/, "")).join(":") + `::/${v6bits}`;
 }

@@ -35,8 +35,8 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 - **Invites** let a machine join by itself. The relay keeps the hash of the invite's key, so only
   invite holders can leave a request. The request is sealed to the hub's public key and the answer
   to the machine's one-time key: the relay can read neither, and can't pose as the hub.
-- **Retention.** Items and receipts are deleted when the hub collects them, and after 7 days at the
-  latest. A box whose hub hasn't called for 90 days deletes itself. The Worker writes no logs of its
+- **Retention.** Items are deleted when the hub collects them, and after 7 days at the latest. A
+  machine has one receipt, replaced by the next, and deleted after 7 days. A box whose hub hasn't called for 90 days deletes itself. The Worker writes no logs of its
   own.
 
 ## Limits
@@ -44,14 +44,16 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 | | |
 |---|---|
 | One sealed batch | 1 MiB |
-| Queued per machine | 2 MiB or 200 batches, then `507 full`: the machine keeps its data and tries later |
-| Per box | 32 machines; 4 MiB for waiting batches, receipts and invite requests together; an 8 MiB database; 2,000 writes an hour |
-| Receipts | 16 KiB each, a machine's newest 64, 512 per box |
-| New boxes | 10 an hour per address, 60 an hour from everyone, 600 alive at once (`BOXES_PER_HOUR` and `MAX_BOXES` in `wrangler.toml`) |
+| Queued per machine | 1 MiB or 100 batches, then `507 full`: the machine keeps its data and tries later |
+| Per box | 32 machines; 2 MiB for waiting batches, receipts and invite requests together; a 3 MiB database; 2,000 writes an hour |
+| Receipts | 16 KiB each, one per machine (each replaces the last) |
+| One collection page | 1 MiB (always at least one batch) |
+| New boxes | 3 a day per address, 60 an hour from everyone, 1,500 alive at once (`BOXES_PER_HOUR` and `MAX_BOXES` in `wrangler.toml`) |
 | Every call | 300 a minute per address |
-| Pairing | a nameplate lives 10 minutes; each joining address posts at most twice, 8 joiner and 8 hub messages in all; a box holds 2 at a time; 20 joiner messages an hour and 60 joiner calls a minute per address |
+| Pairing | a nameplate lives 10 minutes; each joining address posts at most twice, 32 joiner and 64 hub messages in all; a box holds 2 at a time; 20 joiner messages an hour per address, and 60 nameplate calls a minute per address on either side |
 
-"Per address" means an IPv4 address, or an IPv6 /64. JSON bodies must be sent as
+"Per address" means an IPv4 address, or an IPv6 /64; for new boxes, joiner messages and nameplate
+calls, an IPv6 /48 (a tunnel broker hands out whole /48s for free). JSON bodies must be sent as
 `application/json` (`415` otherwise), so a web page can't make its visitors' browsers call the relay.
 | Invites | 4 KiB a request; per box 8 waiting and 16 kept, each kept an hour. Only invite holders can leave one |
 
@@ -66,8 +68,9 @@ git clone https://github.com/Igor-G/tokenhog-relay && cd tokenhog-relay
 npm ci
 ```
 
-In `wrangler.toml`, delete the `routes` line, or change it to a hostname on a domain in your own
-Cloudflare account. Without it the relay runs at `https://tokenhog-relay.<your-subdomain>.workers.dev`.
+In `wrangler.toml`, change the `routes` line to a hostname on a domain in your own Cloudflare
+account. To run it at `https://tokenhog-relay.<your-subdomain>.workers.dev` instead, delete the
+`routes` line and set `workers_dev = true`.
 
 ```sh
 npx wrangler login
@@ -80,15 +83,16 @@ shows carries the relay's address, so other machines follow it.
 ### What the free plan covers
 
 Cloudflare's free plan allows 100,000 Worker requests, 100,000 Durable Object requests and 100,000
-rows written a day, and 5 GB of storage. One hub with a few machines makes a few hundred requests a
-day: machines send every few minutes while they're in use, and the hub waits on a hibernating
-WebSocket, which costs nothing while idle. Rows written are the tighter allowance: each batch costs
-about 15 rows (queued, confirmed, receipt picked up), so a machine sending all day writes about 1,500.
-Your own relay is free; on the free plan the shared one fits a few dozen machines a day. If a daily
+rows written a day, and 5 GB of storage. Tokenhog (0.6 and later) is built to fit a thousand users
+or more in that: machines send at most every 30 minutes while they're in use, the hub collects at
+most every 30 minutes and otherwise waits on a hibernating WebSocket, which costs nothing while
+idle. A batch costs three rows written (stored, deleted when collected, the machine's receipt
+replaced) and about two requests; there are no indexes or counters to update. A user whose
+machines are busy 8 hours a day makes about 50 requests and writes about 50 rows. If a daily
 allowance runs out, machines fall back to direct connections or keep their data until the next day.
 
-The caps above keep one caller from using up the account: a box can't grow past 8 MiB, and
-`MAX_BOXES` × 8 MiB stays under the 5 GB. On the paid plan, raise `MAX_BOXES` to match its storage.
+The caps above keep one caller from using up the account: a box can't grow past 3 MiB, and
+`MAX_BOXES` × 3 MiB stays under the 5 GB. On the paid plan, raise `MAX_BOXES` to match its storage.
 For a public relay, also add a rate limiting rule for the hostname in the Cloudflare dashboard
 (Security › WAF): it stops a flood before it reaches the Worker, where every request counts.
 

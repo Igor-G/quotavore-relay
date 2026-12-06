@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { DAY, LIMITS, MINUTE, err, same, type Out } from "./util";
 
-type Machine = { id: string; send_hash: string; q_bytes: number; q_items: number };
+type Machine = { id: string; send_hash: string };
 type Receipt = { seq: number; data: string };
 type Item = { seq: number; machine: string; data: string };
 type Enroll = { id: string; data: string; reply: string | null; ts: number };
@@ -13,17 +13,22 @@ class Full extends Error {}
 const ENROLL_TABLE =
   "CREATE TABLE IF NOT EXISTS enrolls (id TEXT PRIMARY KEY, data TEXT NOT NULL, reply TEXT, ts INTEGER NOT NULL)";
 
+/**
+ * No indexes and no stored counters: a box holds a few dozen rows, so scanning them is cheap,
+ * while every index entry and counter update is another row written, and rows written are the
+ * scarcest thing on Cloudflare's free plan (100,000 a day for everyone). A batch costs three:
+ * stored, deleted once collected, and the machine's receipt replaced.
+ */
 const SCHEMA = [
   "CREATE TABLE meta (k TEXT PRIMARY KEY, v)",
   "CREATE TABLE machines (id TEXT PRIMARY KEY, send_hash TEXT NOT NULL, q_bytes INTEGER NOT NULL DEFAULT 0, q_items INTEGER NOT NULL DEFAULT 0)",
   "CREATE TABLE items (seq INTEGER PRIMARY KEY, machine TEXT NOT NULL, data TEXT NOT NULL, size INTEGER NOT NULL, ts INTEGER NOT NULL)",
-  "CREATE INDEX items_machine ON items (machine)",
-  "CREATE INDEX items_ts ON items (ts)",
   "CREATE TABLE receipts (seq INTEGER PRIMARY KEY, machine TEXT NOT NULL, data TEXT NOT NULL, ts INTEGER NOT NULL)",
-  "CREATE INDEX receipts_machine ON receipts (machine, seq)",
-  "CREATE INDEX receipts_ts ON receipts (ts)",
   ENROLL_TABLE,
 ];
+
+/** Indexes that boxes made before 0.6 have: dropped the first time such a box wakes up. */
+const OLD_INDEXES = ["items_machine", "items_ts", "receipts_machine", "receipts_ts"];
 
 /**
  * One hub's mailbox. Machines post sealed batches into it; the hub reads them, then deletes what it
@@ -42,11 +47,18 @@ export class Box extends DurableObject<Cloudflare.Env> {
   private writesFrom = 0;
   /** LIMITS.boxDbBytes; a field so tests can lower it */
   private maxDb: number = LIMITS.boxDbBytes;
+  /** the last sequence number handed out, in memory */
+  private lastSeq = 0;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    const old = this.sql
+      .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index'")
+      .toArray()
+      .map((r) => r.name);
+    for (const name of old) if (OLD_INDEXES.includes(name)) this.sql.exec(`DROP INDEX ${name}`);
   }
 
   // ---- hub (read key) ----
@@ -139,26 +151,21 @@ export class Box extends DurableObject<Cloudflare.Env> {
         this.deleteItems("seq <= ?", upto);
         const named = Object.entries(receipts);
         if (named.length === 0) return;
-        // receipts take room too: within the box's budget, and a few hundred at most
+        // receipts take room too, within the box's budget
         const size = named.reduce((t, [, d]) => t + d.length, 0);
-        const held = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM receipts").one().n;
-        if (this.dbFull() || this.used() + size > LIMITS.boxBytes || held + named.length > LIMITS.boxReceipts) throw new Full();
+        if (this.dbFull() || this.used() + size > LIMITS.boxBytes) throw new Full();
         for (const [machine, data] of named) {
           // a machine revoked meanwhile gets nothing
           if (this.sql.exec("SELECT 1 FROM machines WHERE id = ?", machine).toArray().length === 0) continue;
-          this.sql.exec(
-            "INSERT INTO receipts (seq, machine, data, ts) VALUES (?, ?, ?, ?)",
-            this.next(),
-            machine,
-            data,
-            now,
-          );
-          this.sql.exec(
-            "DELETE FROM receipts WHERE machine = ? AND seq NOT IN (SELECT seq FROM receipts WHERE machine = ? ORDER BY seq DESC LIMIT ?)",
-            machine,
-            machine,
-            LIMITS.receiptsKept,
-          );
+          // a receipt says everything the hub has from the machine, so only the newest matters:
+          // it replaces the one before (one row written, not an insert and a delete)
+          const had = this.sql.exec<{ seq: number }>("SELECT seq FROM receipts WHERE machine = ?", machine).toArray();
+          if (had.length === 1) {
+            this.sql.exec("UPDATE receipts SET seq = ?, data = ?, ts = ? WHERE seq = ?", this.next(), data, now, had[0].seq);
+          } else {
+            if (had.length > 1) this.sql.exec("DELETE FROM receipts WHERE machine = ?", machine);
+            this.sql.exec("INSERT INTO receipts (seq, machine, data, ts) VALUES (?, ?, ?, ?)", this.next(), machine, data, now);
+          }
         }
       });
     } catch (e) {
@@ -209,22 +216,14 @@ export class Box extends DurableObject<Cloudflare.Env> {
   async send(id: string, sendHash: string, data: string, size: number): Promise<Out<{ seq: number; receipts: Receipt[] }>> {
     const m = this.machine(id, sendHash);
     if (typeof m === "number") return { s: m };
-    if (m.q_items + 1 > LIMITS.machineItems || m.q_bytes + size > LIMITS.machineBytes) return { s: 507 };
+    const q = this.sql
+      .exec<{ n: number; b: number }>("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM items WHERE machine = ?", id)
+      .one();
+    if (q.n + 1 > LIMITS.machineItems || q.b + size > LIMITS.machineBytes) return { s: 507 };
     if (this.dbFull() || this.used() + size > LIMITS.boxBytes) return { s: 507 };
     if (!this.spend()) return { s: 429 };
-    let seq = 0;
-    this.ctx.storage.transactionSync(() => {
-      seq = this.next();
-      this.sql.exec(
-        "INSERT INTO items (seq, machine, data, size, ts) VALUES (?, ?, ?, ?, ?)",
-        seq,
-        id,
-        data,
-        size,
-        Date.now(),
-      );
-      this.sql.exec("UPDATE machines SET q_bytes = q_bytes + ?, q_items = q_items + 1 WHERE id = ?", size, id);
-    });
+    const seq = this.next();
+    this.sql.exec("INSERT INTO items (seq, machine, data, size, ts) VALUES (?, ?, ?, ?, ?)", seq, id, data, size, Date.now());
     await this.ensureAlarm();
     this.notify();
     return { s: 201, b: { seq, receipts: this.receiptsOf(id) } };
@@ -366,11 +365,22 @@ export class Box extends DurableObject<Cloudflare.Env> {
     this.sql.exec("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", k, v);
   }
 
-  /** The box's own counter, shared by items and receipts. */
+  /**
+   * The box's sequence numbers, shared by items and receipts: the time in microseconds, or one
+   * more than the last if that's later. Nothing is stored for it (a stored counter would be a row
+   * written on every batch). After a restart it starts above every number still in the box, and
+   * above the counter boxes kept before 0.6, so numbers only ever grow.
+   */
   private next(): number {
-    const n = Number(this.get("seq")) + 1;
-    this.set("seq", n);
-    return n;
+    if (this.lastSeq === 0) {
+      this.lastSeq = Math.max(
+        Number(this.get("seq") ?? 0),
+        this.sql.exec<{ n: number }>("SELECT COALESCE(MAX(seq), 0) AS n FROM items").one().n,
+        this.sql.exec<{ n: number }>("SELECT COALESCE(MAX(seq), 0) AS n FROM receipts").one().n,
+      );
+    }
+    this.lastSeq = Math.max(Date.now() * 1000, this.lastSeq + 1);
+    return this.lastSeq;
   }
 
   /** 404 if there's no box, 401 for a wrong key, else null. Notes that the hub called. */
@@ -426,21 +436,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
     return this.sql.exec<Receipt>("SELECT seq, data FROM receipts WHERE machine = ? ORDER BY seq", id).toArray();
   }
 
-  /** Deletes the items matching `where`, and recounts the queues of only the machines that had
-   * some (so deleting nothing writes nothing). */
   private deleteItems(where: string, arg: number): void {
-    const hit = this.sql.exec<{ machine: string }>(`SELECT DISTINCT machine FROM items WHERE ${where}`, arg).toArray();
-    if (hit.length === 0) return;
     this.sql.exec(`DELETE FROM items WHERE ${where}`, arg);
-    for (const { machine } of hit) {
-      this.sql.exec(
-        `UPDATE machines SET
-           q_bytes = (SELECT COALESCE(SUM(size), 0) FROM items WHERE machine = ?1),
-           q_items = (SELECT COUNT(*) FROM items WHERE machine = ?1)
-         WHERE id = ?1`,
-        machine,
-      );
-    }
   }
 
   /** What the box holds against its budget: waiting batches, receipts, invite requests and replies. */
@@ -448,7 +445,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
     this.enrollTable();
     return this.sql
       .exec<{ n: number }>(
-        `SELECT (SELECT COALESCE(SUM(q_bytes), 0) FROM machines)
+        `SELECT (SELECT COALESCE(SUM(size), 0) FROM items)
               + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM receipts)
               + (SELECT COALESCE(SUM(LENGTH(data) + COALESCE(LENGTH(reply), 0)), 0) FROM enrolls) AS n`,
       )
@@ -473,7 +470,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
   }
 
   private waiting(): number {
-    return this.sql.exec<{ n: number }>("SELECT COALESCE(SUM(q_items), 0) AS n FROM machines").one().n;
+    return this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM items").one().n;
   }
 
   private notify(): void {

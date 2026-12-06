@@ -1,4 +1,4 @@
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { DAY, KiB, LIMITS, MiB } from "../src/util";
 import { addMachine, blob, boxStub, call, code, hash, hex, newBox, ok, send } from "./helpers";
@@ -138,11 +138,10 @@ describe("limits", () => {
     expect(await code(send(h, a, blob(MiB + 1)))).toEqual([413, "too_large"]);
   });
 
-  it("holds 2 MiB or 200 items per machine, then says full until the hub collects", async () => {
+  it("holds 1 MiB or 100 items per machine, then says full until the hub collects", async () => {
     const h = await newBox();
     const a = await addMachine(h);
     const b = await addMachine(h);
-    await ok(send(h, a, blob(MiB)), 201);
     await ok(send(h, a, blob(MiB - 10)), 201);
     expect(await code(send(h, a, blob(11)))).toEqual([507, "full"]);
     await ok(send(h, a, blob(10)), 201);
@@ -150,7 +149,7 @@ describe("limits", () => {
     // other machines are unaffected
     await ok(send(h, b, blob(1)), 201);
 
-    for (let i = 0; i < 199; i++) await ok(send(h, b, blob(1)), 201);
+    for (let i = 0; i < 99; i++) await ok(send(h, b, blob(1)), 201);
     expect(await code(send(h, b, blob(1)))).toEqual([507, "full"]);
 
     // the hub collects everything (two pages): room again
@@ -163,13 +162,14 @@ describe("limits", () => {
     await ok(send(h, b, blob(1)), 201);
   });
 
-  it("holds 4 MiB per box, receipts included", async () => {
+  it("holds 2 MiB per box, receipts included", async () => {
     const h = await newBox();
     const ms = [];
     for (let i = 0; i < 3; i++) ms.push(await addMachine(h));
     const t = await ok<{ seq: number }>(send(h, ms[2], blob(100)), 201);
-    // 2 MiB per machine: fill the box to exactly 4 MiB
-    for (const [m, n] of [[ms[0], MiB], [ms[0], MiB], [ms[1], MiB], [ms[1], MiB - 100]] as const) await ok(send(h, m, blob(n)), 201);
+    // 1 MiB per machine: fill the box to exactly 2 MiB
+    const big = await ok<{ seq: number }>(send(h, ms[0], blob(MiB)), 201);
+    await ok(send(h, ms[1], blob(MiB - 100)), 201);
     expect(await code(send(h, ms[2], blob(1)))).toEqual([507, "full"]);
     // a receipt takes room too: deleting the 100-byte batch doesn't make room for 16 KiB, so the
     // whole call is refused and nothing is deleted
@@ -177,47 +177,46 @@ describe("limits", () => {
     expect(await code(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: t.seq, receipts: r } }))).toEqual([507, "full"]);
     expect((await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200)).items[0].seq).toBe(t.seq);
     // once the hub collects more, there's room for both
-    const p1 = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
-    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: p1.items[1].seq, receipts: r } }), 204);
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: big.seq, receipts: r } }), 204);
     await ok(send(h, ms[2], blob(1)), 201);
   });
 
-  it("holds 512 receipts per box", async () => {
+  it("keeps one receipt per machine: a new one replaces it, in place", async () => {
     const h = await newBox();
     const ms = [];
     for (let i = 0; i < 32; i++) ms.push(await addMachine(h));
     const all = Object.fromEntries(ms.map((m) => [m.mid, "AAAA"]));
-    for (let i = 0; i < 16; i++) await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: all } }), 204);
-    expect(await code(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [ms[0].mid]: "AAAA" } } }))).toEqual([
-      507,
-      "full",
-    ]);
-    // a machine that picks up its receipts makes room
-    const got = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: ms[0].S, machine: ms[0].mid }), 200);
-    await ok(call("POST", `/v1/box/${h.box}/receipts/ack`, { key: ms[0].S, machine: ms[0].mid, body: { upto: got.receipts.at(-1)!.seq } }), 204);
-    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [ms[0].mid]: "AAAA" } } }), 204);
+    for (let i = 0; i < 20; i++) await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: all } }), 204);
+    const rows = () => runInDurableObject(boxStub(h.box), (_, state) => state.storage.sql.exec("SELECT 1 FROM receipts").toArray().length);
+    expect(await rows()).toBe(32);
+    const before = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: ms[0].S, machine: ms[0].mid }), 200);
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [ms[0].mid]: "QkJCQg==" } } }), 204);
+    const after = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: ms[0].S, machine: ms[0].mid }), 200);
+    expect(after.receipts).toHaveLength(1);
+    expect(after.receipts[0].data).toBe("QkJCQg==");
+    // its number grows, so an old machine's ack of the one before doesn't delete it
+    expect(after.receipts[0].seq).toBeGreaterThan(before.receipts[0].seq);
+    await ok(call("POST", `/v1/box/${h.box}/receipts/ack`, { key: ms[0].S, machine: ms[0].mid, body: { upto: before.receipts[0].seq } }), 204);
+    expect(await rows()).toBe(32);
   });
 
-  it("recounts only the machines whose batches it deleted", async () => {
+  it("drops the indexes a box made before 0.6 had, keeping what it holds", async () => {
     const h = await newBox();
     const a = await addMachine(h);
-    const b = await addMachine(h);
     const s = await ok<{ seq: number }>(send(h, a, blob(10)), 201);
-    await ok(send(h, b, blob(20)), 201);
-    const queues = () =>
-      runInDurableObject(boxStub(h.box), (_, state) =>
-        Object.fromEntries(
-          state.storage.sql.exec<{ id: string; q_bytes: number }>("SELECT id, q_bytes FROM machines").toArray().map((m) => [m.id, m.q_bytes]),
-        ),
-      );
-    // mark b's count: a write to b's row would put the real value back
     await runInDurableObject(boxStub(h.box), (_, state) => {
-      state.storage.sql.exec("UPDATE machines SET q_bytes = 999 WHERE id = ?", b.mid);
+      state.storage.sql.exec("CREATE INDEX items_machine ON items (machine)");
+      state.storage.sql.exec("CREATE INDEX receipts_ts ON receipts (ts)");
     });
-    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0 } }), 204);
-    expect(await queues()).toEqual({ [a.mid]: 10, [b.mid]: 999 });
-    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: s.seq } }), 204);
-    expect(await queues()).toEqual({ [a.mid]: 0, [b.mid]: 999 });
+    // the object starts again, as after a restart: the indexes go, and numbers keep growing
+    // past the old stored counter
+    const names = await runInDurableObject(boxStub(h.box), (box, state) => {
+      new (box.constructor as new (s: DurableObjectState, e: typeof env) => unknown)(state, env);
+      return state.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'").toArray();
+    });
+    expect(names).toEqual([]);
+    const page = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    expect(page.items.map((i) => i.seq)).toEqual([s.seq]);
   });
 
   it("limits writes per box per hour", async () => {
@@ -274,12 +273,13 @@ describe("limits", () => {
     await addMachine(h);
   });
 
-  it("pages at 2 MiB, always at least one item", async () => {
+  it("pages at 1 MiB, always at least one item", async () => {
     const h = await newBox();
     const a = await addMachine(h);
     const b = await addMachine(h);
-    const one = blob(MiB);
-    for (const m of [a, a, b]) await ok(send(h, m, one), 201);
+    await ok(send(h, a, blob(MiB / 2)), 201);
+    await ok(send(h, a, blob(MiB / 2)), 201);
+    await ok(send(h, b, blob(MiB)), 201);
     const p1 = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
     expect(p1.items).toHaveLength(2);
     expect(p1.more).toBe(true);
@@ -288,7 +288,7 @@ describe("limits", () => {
     expect(p2.more).toBe(false);
   });
 
-  it("keeps receipts to 16 KiB each and a machine's newest 64", async () => {
+  it("keeps receipts to 16 KiB each, and only a machine's newest", async () => {
     const h = await newBox();
     const a = await addMachine(h);
     expect(await code(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [a.mid]: blob(16 * KiB + 1) } } }))).toEqual([
@@ -296,14 +296,12 @@ describe("limits", () => {
       "too_large",
     ]);
     await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [a.mid]: blob(16 * KiB) } } }), 204);
-    for (let i = 0; i < 70; i++) {
+    for (let i = 0; i < 5; i++) {
       const data = btoa(`r${String(i).padStart(2, "0")}`);
       await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [a.mid]: data } } }), 204);
     }
     const r = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: a.S, machine: a.mid }), 200);
-    expect(r.receipts).toHaveLength(64);
-    expect(atob(r.receipts[0].data)).toBe("r06");
-    expect(atob(r.receipts[63].data)).toBe("r69");
+    expect(r.receipts.map((x) => atob(x.data))).toEqual(["r04"]);
   });
 });
 
@@ -311,7 +309,7 @@ describe("housekeeping", () => {
   it("deletes items and receipts older than 7 days", async () => {
     const h = await newBox();
     const a = await addMachine(h);
-    const old = await ok<{ seq: number }>(send(h, a, blob(MiB)), 201);
+    const old = await ok<{ seq: number }>(send(h, a, blob(MiB - 100)), 201);
     await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: { [a.mid]: "AAAA" } } }), 204);
     const stub = boxStub(h.box);
     await runInDurableObject(stub, (_, state) => {
@@ -328,7 +326,7 @@ describe("housekeeping", () => {
     const r = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: a.S, machine: a.mid }), 200);
     expect(r.receipts).toEqual([]);
     // the space it took is free again
-    await ok(send(h, a, blob(MiB)), 201);
+    await ok(send(h, a, blob(MiB - 100)), 201);
     // and the next run is scheduled
     await runInDurableObject(stub, async (_, state) => {
       expect(await state.storage.getAlarm()).not.toBeNull();
@@ -354,7 +352,7 @@ describe("housekeeping", () => {
     expect(await code(call("GET", `/v1/box/${h.box}/in`, { key: h.R }))).toEqual([404, "not_found"]);
   });
 
-  it("notes when the hub last called, at most hourly", async () => {
+  it("notes when the hub last called, at most daily", async () => {
     const h = await newBox();
     const stub = boxStub(h.box);
     const seen = () =>
@@ -363,7 +361,12 @@ describe("housekeeping", () => {
     await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
     expect(await seen()).toBe(first);
     await runInDurableObject(stub, (_, state) => {
-      state.storage.sql.exec("UPDATE meta SET v = ? WHERE k = 'seen'", Date.now() - 2 * 3600_000);
+      state.storage.sql.exec("UPDATE meta SET v = ? WHERE k = 'seen'", Date.now() - 23 * 3600_000);
+    });
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    expect(Date.now() - (await seen())).toBeGreaterThan(22 * 3600_000);
+    await runInDurableObject(stub, (_, state) => {
+      state.storage.sql.exec("UPDATE meta SET v = ? WHERE k = 'seen'", Date.now() - 25 * 3600_000);
     });
     await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
     expect(Date.now() - (await seen())).toBeLessThan(60_000);
