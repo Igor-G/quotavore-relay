@@ -1,0 +1,5 @@
+# Copy to .dev.vars for `npm run dev` (.dev.vars is gitignored). On Cloudflare, set the real one with
+#   npx wrangler secret put BOX_SECRET
+BOX_SECRET=dev-secret-change-me
+# an easy proof of work for local experiments
+POW_BITS=8

@@ -1,7 +1,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { DAY, KiB, LIMITS, MiB } from "../src/util";
-import { addMachine, blob, boxStub, call, code, hash, hex, newBox, ok, send } from "./helpers";
+import { addMachine, age, blob, boxIdOf, boxStub, call, code, hash, hex, inBox, newBox, ok, send, setMeta } from "./helpers";
 
 type Items = { items: { seq: number; machine: string; data: string }[]; more: boolean };
 type Receipts = { receipts: { seq: number; data: string }[] };
@@ -122,7 +122,8 @@ describe("mailbox", () => {
   });
 
   it("doesn't store anything for a box ID nobody created", async () => {
-    const box = hex(16);
+    // signed, so it gets past the Worker, but never made
+    const box = await boxIdOf(await hash(hex(32)));
     expect(await code(call("GET", `/v1/box/${box}/in`, { key: hex(32) }))).toEqual([404, "not_found"]);
     await runInDurableObject(boxStub(box), (_, state) => {
       expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM sqlite_master").one().n).toBe(0);
@@ -183,10 +184,12 @@ describe("limits", () => {
 
   it("keeps one receipt per machine: a new one replaces it, in place", async () => {
     const h = await newBox();
+    // an older box's quota, for this many rows
+    await age(h.box, 8 * DAY);
     const ms = [];
     for (let i = 0; i < 32; i++) ms.push(await addMachine(h));
     const all = Object.fromEntries(ms.map((m) => [m.mid, "AAAA"]));
-    for (let i = 0; i < 20; i++) await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: all } }), 204);
+    for (let i = 0; i < 5; i++) await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: all } }), 204);
     const rows = () => runInDurableObject(boxStub(h.box), (_, state) => state.storage.sql.exec("SELECT 1 FROM receipts").toArray().length);
     expect(await rows()).toBe(32);
     const before = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: ms[0].S, machine: ms[0].mid }), 200);
@@ -198,46 +201,6 @@ describe("limits", () => {
     expect(after.receipts[0].seq).toBeGreaterThan(before.receipts[0].seq);
     await ok(call("POST", `/v1/box/${h.box}/receipts/ack`, { key: ms[0].S, machine: ms[0].mid, body: { upto: before.receipts[0].seq } }), 204);
     expect(await rows()).toBe(32);
-  });
-
-  it("drops the indexes a box made before 0.6 had, keeping what it holds", async () => {
-    const h = await newBox();
-    const a = await addMachine(h);
-    const s = await ok<{ seq: number }>(send(h, a, blob(10)), 201);
-    await runInDurableObject(boxStub(h.box), (_, state) => {
-      state.storage.sql.exec("CREATE INDEX items_machine ON items (machine)");
-      state.storage.sql.exec("CREATE INDEX receipts_ts ON receipts (ts)");
-    });
-    // the object starts again, as after a restart: the indexes go, and numbers keep growing
-    // past the old stored counter
-    const names = await runInDurableObject(boxStub(h.box), (box, state) => {
-      new (box.constructor as new (s: DurableObjectState, e: typeof env) => unknown)(state, env);
-      return state.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'").toArray();
-    });
-    expect(names).toEqual([]);
-    const page = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
-    expect(page.items.map((i) => i.seq)).toEqual([s.seq]);
-  });
-
-  it("limits writes per box per hour", async () => {
-    const h = await newBox();
-    const a = await addMachine(h);
-    await runInDurableObject(boxStub(h.box), (box) => {
-      Object.assign(box, { writes: LIMITS.boxWritesPerHour, writesFrom: Date.now() });
-    });
-    expect(await code(send(h, a, blob(1)))).toEqual([429, "rate_limited"]);
-    expect(await code(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0 } }))).toEqual([429, "rate_limited"]);
-    expect(await code(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, body: { send_hash: await hash(hex(32)) } }))).toEqual([
-      429,
-      "rate_limited",
-    ]);
-    // reading isn't writing
-    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
-    // a new hour
-    await runInDurableObject(boxStub(h.box), (box) => {
-      Object.assign(box, { writesFrom: Date.now() - LIMITS.hourMs });
-    });
-    await ok(send(h, a, blob(1)), 201);
   });
 
   it("writes nothing new once the database reaches its ceiling", async () => {
@@ -340,36 +303,28 @@ describe("housekeeping", () => {
     const stub = boxStub(h.box);
 
     // 89 days: kept, and a machine's sends don't count as the hub calling
-    await runInDurableObject(stub, (_, state) => {
-      state.storage.sql.exec("UPDATE meta SET v = ? WHERE k = 'seen'", Date.now() - 89 * DAY);
-    });
+    await setMeta(h.box, "seen", Date.now() - 89 * DAY);
     await ok(send(h, a, blob(10)), 201);
     await runDurableObjectAlarm(stub);
-    await runInDurableObject(stub, (_, state) => {
-      state.storage.sql.exec("UPDATE meta SET v = ? WHERE k = 'seen'", Date.now() - 91 * DAY);
-    });
+    expect(await inBox(h.box, (b) => b.live)).toBe(true);
+    await setMeta(h.box, "seen", Date.now() - 91 * DAY);
     await runDurableObjectAlarm(stub);
     expect(await code(call("GET", `/v1/box/${h.box}/in`, { key: h.R }))).toEqual([404, "not_found"]);
   });
 
   it("notes when the hub last called, at most daily", async () => {
     const h = await newBox();
-    const stub = boxStub(h.box);
-    const seen = () =>
-      runInDurableObject(stub, (_, state) => Number(state.storage.sql.exec("SELECT v FROM meta WHERE k = 'seen'").one().v));
-    const first = await seen();
+    const stored = () =>
+      inBox(h.box, (_, state) => state.storage.sql.exec("SELECT v FROM meta WHERE k = 'seen'").toArray()[0]?.v);
+    // until a day has passed, "created" stands for it: nothing is written
     await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
-    expect(await seen()).toBe(first);
-    await runInDurableObject(stub, (_, state) => {
-      state.storage.sql.exec("UPDATE meta SET v = ? WHERE k = 'seen'", Date.now() - 23 * 3600_000);
-    });
+    expect(await stored()).toBeUndefined();
+    await setMeta(h.box, "seen", Date.now() - 23 * 3600_000);
     await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
-    expect(Date.now() - (await seen())).toBeGreaterThan(22 * 3600_000);
-    await runInDurableObject(stub, (_, state) => {
-      state.storage.sql.exec("UPDATE meta SET v = ? WHERE k = 'seen'", Date.now() - 25 * 3600_000);
-    });
+    expect(Date.now() - Number(await stored())).toBeGreaterThan(22 * 3600_000);
+    await setMeta(h.box, "seen", Date.now() - 25 * 3600_000);
     await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
-    expect(Date.now() - (await seen())).toBeLessThan(60_000);
+    expect(Date.now() - Number(await stored())).toBeLessThan(60_000);
   });
 });
 
@@ -440,5 +395,22 @@ describe("websocket", () => {
     expect(await code(connect(h.box, hex(32)))).toEqual([401, "unauthorized"]);
     expect(await code(call("GET", `/v1/box/${h.box}/ws`, { key: h.R }))).toEqual([400, "bad_request"]);
     expect(await code(connect(hex(16), h.R))).toEqual([404, "not_found"]);
+  });
+
+  it("closes a socket that sends anything but ping, and counts each upgrade against the box", async () => {
+    const h = await newBox();
+    const before = await inBox(h.box, (b) => b.used.req);
+    const ws = (await connect(h.box, h.R)).webSocket!;
+    ws.accept();
+    const closed = new Promise<number>((r) => ws.addEventListener("close", (e) => r(e.code)));
+    const m = messages(ws);
+    await m.next();
+    expect(await inBox(h.box, (b) => b.used.req)).toBe(before + 1);
+    ws.send("ping");
+    expect(await m.next()).toBe("pong");
+    ws.send("hello");
+    expect(await closed).toBe(1008);
+    // nothing was echoed
+    expect(m.got).toEqual([]);
   });
 });

@@ -1,13 +1,17 @@
-// The Worker in front of the mailboxes. It checks every request's shape, key format and size
-// before it wakes a Durable Object, so malformed or oversized requests cost almost nothing.
+// The Worker in front of the mailboxes. It checks every request's shape, key format, size and box
+// signature before it wakes a Durable Object, and remembers refusals that last (a box over its
+// quota, an address over its allowance) so it can repeat them without waking anything.
 
 import { Box } from "./box";
+import { Budget } from "./budget";
 import { Census } from "./census";
+import { boxIdFor, powBits, powOk, signedBox } from "./ids";
 import { Limiter } from "./limiter";
 import { Nameplates, type Side } from "./nameplates";
 import {
   KiB,
   LIMITS,
+  MINUTE,
   addressBucket,
   b64len,
   b64max,
@@ -20,14 +24,17 @@ import {
   isRequest,
   json,
   nameplate,
-  randomHex,
+  rated,
   readJson,
   respond,
+  setting,
   sha256hex,
+  utcDay,
   type Out,
+  type Scope,
 } from "./util";
 
-export { Box, Census, Limiter, Nameplates };
+export { Box, Budget, Census, Limiter, Nameplates };
 
 declare global {
   namespace Cloudflare {
@@ -36,13 +43,23 @@ declare global {
       NAMEPLATES: DurableObjectNamespace<Nameplates>;
       LIMITER: DurableObjectNamespace<Limiter>;
       CENSUS: DurableObjectNamespace<Census>;
+      BUDGET: DurableObjectNamespace<Budget>;
+      /** signs box IDs (a Worker secret: `wrangler secret put BOX_SECRET`). Without it the relay
+       * makes no boxes and answers 404 for every box. */
+      BOX_SECRET?: string;
       /** per address, every /v1 request (Workers rate limiting: counted in memory, no storage) */
       RATE?: RateLimit;
-      /** per address, a joiner's nameplate calls (they need no key) */
+      /** per address, nameplate calls on either side */
       PLATE?: RateLimit;
       /** overrides LIMITS.boxesPerHourAll and LIMITS.maxBoxes */
       BOXES_PER_HOUR?: string;
       MAX_BOXES?: string;
+      /** overrides LIMITS.powBits */
+      POW_BITS?: string;
+      /** override LIMITS.budget (the relay's daily ceilings) */
+      BUDGET_REQUESTS?: string;
+      BUDGET_ROWS_WRITTEN?: string;
+      BUDGET_ROWS_READ?: string;
     }
     interface GlobalProps {
       mainModule: typeof import("./index");
@@ -61,6 +78,44 @@ const BODY = {
   enrollReply: b64max(LIMITS.enrollReplyBytes) + 256,
 };
 
+// ---- refusals remembered in this isolate (best effort: each Cloudflare location has its own) ----
+
+type Refusal = { until: number; status: number; error?: string };
+const refused = new Map<string, Refusal>();
+const REFUSED_MAX = 10_000;
+/** how long a box that doesn't exist is remembered */
+const GONE_MS = MINUTE;
+
+/** A remembered refusal still in force, as a response. */
+function recall(k: string): Response | null {
+  const r = refused.get(k);
+  if (!r) return null;
+  if (r.until <= Date.now()) {
+    refused.delete(k);
+    return null;
+  }
+  return r.status === 429 ? err(429, r.error, r.until) : err(r.status);
+}
+
+function remember(k: string, r: Refusal): void {
+  refused.delete(k);
+  if (refused.size >= REFUSED_MAX) {
+    const now = Date.now();
+    for (const [key, v] of refused) if (v.until <= now) refused.delete(key);
+    // still full: forget the oldest (a Map iterates in insertion order)
+    for (const key of refused.keys()) {
+      if (refused.size < REFUSED_MAX) break;
+      refused.delete(key);
+    }
+  }
+  refused.set(k, r);
+}
+
+/** For tests: forget everything remembered. */
+export function forgetRefusals(): void {
+  refused.clear();
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     try {
@@ -75,6 +130,7 @@ async function route(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const p = url.pathname.split("/").slice(1);
   const m = req.method;
+  const ip = req.headers.get("cf-connecting-ip");
 
   if (url.pathname === "/" && m === "GET") {
     return new Response("Tokenhog relay. https://github.com/Igor-G/tokenhog-relay\n", {
@@ -83,19 +139,28 @@ async function route(req: Request, env: Env): Promise<Response> {
   }
   if (p[0] !== "v1") return err(404);
   // before anything wakes a Durable Object: a cheap per-address cap on everything
-  if (!(await rated(env.RATE, req))) return err(429);
-  if (p.length === 1 && m === "GET") return json({ relay: "tokenhog", v: 1 });
+  if (!(await rated(env.RATE, ip))) return err(429);
+  if (p.length === 1 && m === "GET") return json({ relay: "tokenhog", v: 1, pow: { bits: powBits(env), day: utcDay() } });
 
   if (p[1] === "box") {
     if (p.length === 2 && m === "POST") return createBox(req, env);
     if (p.length < 3) return err(404);
     if (!isBox(p[2])) return err(400);
     const box = p[2];
+    // a box this relay didn't make (or any box, without the secret) doesn't exist: no object wakes
+    if (!(await signedBox(env.BOX_SECRET, box))) return err(404);
+    const known = recall(`b:${box}`) ?? recall(`x:${box}`);
+    if (known) return known;
     const rest = p.slice(3).join("/");
     const stub = () => env.BOX.get(env.BOX.idFromName(box));
+    /** Answers a box's result, remembering refusals that last. `who` names the key used. */
+    const answer = (o: Out, who: string): Response => {
+      note(o, { box: `b:${box}`, key: `k:${box}:${who}`, gone: `x:${box}` });
+      return respond(o);
+    };
 
     // invites: the hub (read key) sets the invite's key and answers; a machine (invite key) asks
-    if (p[3] === "enroll" || (p[3] === "enrollments" && p.length === 4)) return enroll(req, env, p, stub);
+    if (p[3] === "enroll" || (p[3] === "enrollments" && p.length === 4)) return enroll(req, p, stub, answer);
 
     // calls with the hub's read key
     const hubCall: Record<string, true> = { "DELETE ": true, "GET in": true, "POST done": true, "GET ws": true, "POST nameplate": true };
@@ -103,37 +168,52 @@ async function route(req: Request, env: Env): Promise<Response> {
       const key = bearer(req);
       if (!key) return err(401);
       const rh = await sha256hex(key);
+      const mine = recall(`k:${box}:${rh}`);
+      if (mine) return mine;
       switch (`${m} ${rest}`) {
         case "DELETE ":
-          return respond(await stub().destroy(rh));
+          return answer(await stub().destroy(rh), rh);
         case "GET in": {
           const after = count(url.searchParams.get("after") ?? "0");
           if (after === null) return err(400);
-          return respond(await stub().read(rh, after));
+          return answer(await stub().read(rh, after), rh);
         }
         case "POST done":
-          return done(req, rh, stub);
+          return done(req, rh, stub, answer);
         case "GET ws": {
           if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return err(400);
           const headers = new Headers(req.headers);
           headers.set("x-read-hash", rh);
           headers.delete("authorization");
-          return stub().fetch(new Request(req.url, { method: "GET", headers }));
+          const res = await stub().fetch(new Request(req.url, { method: "GET", headers }));
+          if (res.status === 101) return res;
+          const o: Out = { s: res.status, scope: (res.headers.get("x-scope") as Scope | null) ?? undefined };
+          try {
+            const b = (await res.json()) as { error?: string; until?: number };
+            o.e = b.error;
+            o.until = b.until;
+          } catch {
+            // no body
+          }
+          return answer(o, rh);
         }
         case "POST nameplate": {
-          const ok: Out = await stub().hub(rh);
-          if (ok.s !== 204) return respond(ok);
+          const ok: Out = await stub().nameplate(rh);
+          if (ok.s !== 204) return answer(ok, rh);
+          const caller = await callerOf(ip);
           const np = env.NAMEPLATES.get(env.NAMEPLATES.idFromName("all"));
-          return respond(await np.create(box, rh));
+          const o = await np.create(box, rh, caller);
+          note(o, { caller: `n:${caller}`, plates: "n:*" });
+          return respond(o);
         }
       }
       // machines/{id}
       if (!isMachine(p[4])) return err(400);
-      if (m === "DELETE") return respond(await stub().deleteMachine(rh, p[4]));
+      if (m === "DELETE") return answer(await stub().deleteMachine(rh, p[4]), rh);
       const body = await readJson(req, BODY.small);
       if ("s" in body) return err(body.s);
       if (!isKey(body.v.send_hash)) return err(400);
-      return respond(await stub().putMachine(rh, p[4], body.v.send_hash));
+      return answer(await stub().putMachine(rh, p[4], body.v.send_hash), rh);
     }
 
     // calls with a machine's send key
@@ -144,20 +224,23 @@ async function route(req: Request, env: Env): Promise<Response> {
       if (!key || machine === null) return err(401);
       if (!isMachine(machine)) return err(400);
       const sh = await sha256hex(key);
-      if (sendCall === "GET receipts") return respond(await stub().receipts(machine, sh));
+      const who = `${machine}:${sh}`;
+      const mine = recall(`k:${box}:${who}`);
+      if (mine) return mine;
+      if (sendCall === "GET receipts") return answer(await stub().receipts(machine, sh), who);
       if (sendCall === "POST receipts/ack") {
         const body = await readJson(req, BODY.small);
         if ("s" in body) return err(body.s);
         const upto = count(body.v.upto);
         if (upto === null) return err(400);
-        return respond(await stub().ack(machine, sh, upto));
+        return answer(await stub().ack(machine, sh, upto), who);
       }
       const body = await readJson(req, BODY.item);
       if ("s" in body) return err(body.s);
       const size = b64len(body.v.data);
       if (size === null) return err(400);
       if (size > LIMITS.itemBytes) return err(413);
-      return respond(await stub().send(machine, sh, body.v.data as string, size));
+      return answer(await stub().send(machine, sh, body.v.data as string, size), who);
     }
     return err(404);
   }
@@ -165,28 +248,34 @@ async function route(req: Request, env: Env): Promise<Response> {
   if (p[1] === "nameplate" && p.length >= 3) {
     const n = nameplate(p[2]);
     if (n === null) return err(400);
-    const np = env.NAMEPLATES.get(env.NAMEPLATES.idFromName("all"));
-    if (p.length === 3 && m === "DELETE") {
-      const key = bearer(req);
-      if (!key) return err(401);
-      return respond(await np.remove(n, await sha256hex(key)));
-    }
-    if (p.length !== 4 || (p[3] !== "hub" && p[3] !== "joiner") || (m !== "GET" && m !== "POST")) return err(404);
-    const side = p[3] as Side;
+    const isDelete = p.length === 3 && m === "DELETE";
+    if (!isDelete && (p.length !== 4 || (p[3] !== "hub" && p[3] !== "joiner") || (m !== "GET" && m !== "POST"))) return err(404);
+    const caller = await callerOf(ip);
+    const known = recall(`n:${caller}`) ?? recall("n:*");
+    if (known) return known;
+    const side = (isDelete ? "hub" : p[3]) as Side;
     let rh: string | null = null;
     if (side === "hub") {
       const key = bearer(req);
       if (!key) return err(401);
       rh = await sha256hex(key);
     }
+    // a joiner may name itself with a random X-Joiner (one per attempt); older clients don't
+    const joiner = side === "joiner" ? req.headers.get("x-joiner") : null;
+    if (joiner !== null && !isMachine(joiner)) return err(400);
     // limited per address on both sides, so nameplates can't be scanned: a joiner needs no key,
     // and a made-up hub key gets the same answer as a nameplate that doesn't exist
-    if (!(await rated(env.PLATE, req, 48))) return err(429);
-    const caller = await sha256hex(`caller:${addressBucket(req.headers.get("cf-connecting-ip"))}`);
+    if (!(await rated(env.PLATE, ip))) return err(429);
+    const np = env.NAMEPLATES.get(env.NAMEPLATES.idFromName("all"));
+    const answer = (o: Out) => {
+      note(o, { caller: `n:${caller}`, plates: "n:*" });
+      return respond(o);
+    };
+    if (isDelete) return answer(await np.remove(n, rh!, caller));
     if (m === "GET") {
       const after = count(url.searchParams.get("after") ?? "0");
       if (after === null) return err(400);
-      return respond(await np.read(n, side, rh, after, caller));
+      return answer(await np.read(n, side, rh, after, caller, joiner));
     }
     const body = await readJson(req, BODY.nameplate);
     if ("s" in body) return err(body.s);
@@ -196,50 +285,93 @@ async function route(req: Request, env: Env): Promise<Response> {
     // the hub may address one joiner (the tag it saw as `from`)
     const to = side === "hub" && body.v.to !== undefined ? body.v.to : null;
     if (to !== null && !isMachine(to)) return err(400);
-    if (side === "joiner" && !(await limit(req, env, "join", LIMITS.joinsPerHour, LIMITS.hourMs))) return err(429);
-    return respond(await np.post(n, side, rh, body.v.data as string, caller, to));
+    return answer(await np.post(n, side, rh, body.v.data as string, caller, joiner, to));
   }
 
   return err(404);
+}
+
+/** Remembers a refusal under the key its scope names, if it has one. */
+function note(o: Out, keys: Partial<Record<Scope, string>>): void {
+  if (!o.scope) return;
+  const k = keys[o.scope];
+  if (!k) return;
+  if (o.s === 429 && o.until !== undefined) remember(k, { until: o.until, status: 429, error: o.e });
+  else if (o.s === 404 && o.scope === "gone") remember(k, { until: Date.now() + GONE_MS, status: 404 });
+}
+
+/** A calling address (IPv4, or IPv6 /48), hashed before it names anything. */
+function callerOf(ip: string | null): Promise<string> {
+  return sha256hex(`caller:${addressBucket(ip, 48)}`);
 }
 
 async function createBox(req: Request, env: Env): Promise<Response> {
   const body = await readJson(req, BODY.small);
   if ("s" in body) return err(body.s);
   if (!isKey(body.v.read_hash)) return err(400);
+  const secret = env.BOX_SECRET;
+  // without the secret, box IDs can't be signed: refuse rather than run unprotected
+  if (!secret) return err(503);
+  // the proof of work first: it needs no storage, and nothing below runs without it
+  const bits = powBits(env);
+  if (!(await powOk(body.v.read_hash, body.v.day, body.v.nonce, bits))) {
+    return json({ error: "pow", bits, day: utcDay() }, 403);
+  }
+  const bucket = addressBucket(req.headers.get("cf-connecting-ip"), 48);
+  const known = recall(`c:${bucket}`) ?? recall("c:*");
+  if (known) return known;
+  // one read hash, one box: the same proof again finds it taken
+  const box = await boxIdFor(secret, body.v.read_hash);
+  const stub = env.BOX.get(env.BOX.idFromName(box));
+  if (await stub.isTaken()) return err(409);
   // a main machine makes one box; a few a day per address leaves room to start over
-  if (!(await limit(req, env, "boxday", LIMITS.boxesPerDay, LIMITS.dayMs))) return err(429);
+  const mine = await env.LIMITER.get(env.LIMITER.idFromName(await sha256hex(`boxday:${bucket}`))).hit(LIMITS.boxesPerDay, LIMITS.dayMs);
+  if (mine) {
+    remember(`c:${bucket}`, { until: mine, status: 429 });
+    return err(429, undefined, mine);
+  }
   // and from everyone together, so changing addresses doesn't help
   const all = setting(env.BOXES_PER_HOUR, LIMITS.boxesPerHourAll);
-  if (!(await env.LIMITER.get(env.LIMITER.idFromName("box:*")).hit(all, LIMITS.hourMs))) return err(429);
+  const ours = await env.LIMITER.get(env.LIMITER.idFromName("box:*")).hit(all, LIMITS.hourMs);
+  if (ours) {
+    remember("c:*", { until: ours, status: 429 });
+    return err(429, undefined, ours);
+  }
   const census = env.CENSUS.get(env.CENSUS.idFromName("all"));
   if (!(await census.reserve(setting(env.MAX_BOXES, LIMITS.maxBoxes)))) return err(507);
   try {
-    for (let tries = 0; tries < 3; tries++) {
-      const box = randomHex(16);
-      if (await env.BOX.get(env.BOX.idFromName(box)).init(body.v.read_hash)) return json({ box }, 201);
+    const o: Out = await stub.init(body.v.read_hash);
+    if (o.s === 201) {
+      refused.delete(`x:${box}`);
+      return json({ box }, 201);
     }
+    await census.release();
+    return respond(o);
   } catch {
-    // fall through: the place is given back either way
+    // the place is given back either way
   }
   await census.release();
   return json({ error: "internal" }, 500);
 }
 
+type Answer = (o: Out, who: string) => Response;
+
 /** Requests from machines holding the hub's invite, and the hub's answers. */
-async function enroll(req: Request, env: Env, p: string[], stub: () => DurableObjectStub<Box>): Promise<Response> {
+async function enroll(req: Request, p: string[], stub: () => DurableObjectStub<Box>, answer: Answer): Promise<Response> {
   const m = req.method;
   const key = bearer(req);
   if (!key) return err(401);
   const h = await sha256hex(key);
+  const mine = recall(`k:${p[2]}:${h}`);
+  if (mine) return mine;
   // the hub's calls
-  if (p[3] === "enrollments") return m === "GET" ? respond(await stub().enrollments(h)) : err(404);
+  if (p[3] === "enrollments") return m === "GET" ? answer(await stub().enrollments(h), h) : err(404);
   if (p.length === 4 && (m === "PUT" || m === "DELETE")) {
-    if (m === "DELETE") return respond(await stub().setEnroll(h, null));
+    if (m === "DELETE") return answer(await stub().setEnroll(h, null), h);
     const body = await readJson(req, BODY.small);
     if ("s" in body) return err(body.s);
     if (!isKey(body.v.enroll_hash)) return err(400);
-    return respond(await stub().setEnroll(h, body.v.enroll_hash));
+    return answer(await stub().setEnroll(h, body.v.enroll_hash), h);
   }
   if (p.length === 6 && p[5] === "reply" && m === "POST") {
     if (!isRequest(p[4])) return err(400);
@@ -248,12 +380,12 @@ async function enroll(req: Request, env: Env, p: string[], stub: () => DurableOb
     const size = b64len(body.v.data);
     if (size === null) return err(400);
     if (size > LIMITS.enrollReplyBytes) return err(413);
-    return respond(await stub().enrollReply(h, p[4], body.v.data as string));
+    return answer(await stub().enrollReply(h, p[4], body.v.data as string), h);
   }
   // a machine's calls
   if (p.length === 5 && m === "GET") {
     if (!isRequest(p[4])) return err(400);
-    return respond(await stub().enrollAnswer(h, p[4]));
+    return answer(await stub().enrollAnswer(h, p[4]), h);
   }
   if (p.length === 4 && m === "POST") {
     const body = await readJson(req, BODY.enroll);
@@ -264,12 +396,12 @@ async function enroll(req: Request, env: Env, p: string[], stub: () => DurableOb
     if (size > LIMITS.enrollBytes) return err(413);
     // no per-address limit: it would write before the key is checked. The box caps requests
     // itself, after checking the invite key, so without the key nothing is written.
-    return respond(await stub().enroll(h, body.v.id, body.v.data as string));
+    return answer(await stub().enroll(h, body.v.id, body.v.data as string), h);
   }
   return err(404);
 }
 
-async function done(req: Request, rh: string, stub: () => DurableObjectStub<Box>): Promise<Response> {
+async function done(req: Request, rh: string, stub: () => DurableObjectStub<Box>, answer: Answer): Promise<Response> {
   const body = await readJson(req, BODY.done);
   if ("s" in body) return err(body.s);
   const upto = count(body.v.upto);
@@ -285,25 +417,5 @@ async function done(req: Request, rh: string, stub: () => DurableObjectStub<Box>
     if (size > LIMITS.receiptBytes) return err(413);
     receipts[machine] = data as string;
   }
-  return respond(await stub().done(rh, upto, receipts));
-}
-
-/** One use of a scarce per-address allowance (an IPv6 address counts by its /48). The address is
- * hashed before it names anything. */
-async function limit(req: Request, env: Env, what: string, n: number, windowMs: number): Promise<boolean> {
-  const id = env.LIMITER.idFromName(await sha256hex(`${what}:${addressBucket(req.headers.get("cf-connecting-ip"), 48)}`));
-  return env.LIMITER.get(id).hit(n, windowMs);
-}
-
-/** A Workers rate limit, per address. Without the binding (a relay set up without it), no limit. */
-async function rated(rl: RateLimit | undefined, req: Request, v6bits: 48 | 64 = 64): Promise<boolean> {
-  if (!rl) return true;
-  const key = await sha256hex(`rate:${v6bits}:${addressBucket(req.headers.get("cf-connecting-ip"), v6bits)}`);
-  return (await rl.limit({ key })).success;
-}
-
-/** A positive whole number from a wrangler.toml variable, or the default. */
-function setting(v: string | undefined, def: number): number {
-  const n = Number(v);
-  return Number.isSafeInteger(n) && n > 0 ? n : def;
+  return answer(await stub().done(rh, upto, receipts), rh);
 }

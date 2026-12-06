@@ -94,23 +94,34 @@ This section is the contract between the relay and Tokenhog.
 **Conventions**
 - IDs and keys are lowercase hex. A `box` is 32 hex characters (128 bits), a `machine_id` 16
   (64 bits), and a key 64 (256 bits).
+- A box ID is `r || tag`: `r = sha256("box-id:" + read_hash)[0:24 hex]` and
+  `tag = HMAC-SHA256(BOX_SECRET, r)[0:8 hex]`. The Worker checks the tag in constant time and
+  answers `404` for any other ID without waking a Durable Object. Boxes made before 0.7 had random
+  IDs; they are gone.
 - A key hash is `sha256(utf8(key_hex))` as lowercase hex. The relay stores only hashes.
 - The key goes in `Authorization: Bearer <key_hex>`. The read key `R` belongs to the hub; the send
   key `S` belongs to one machine and comes with `X-Machine: <machine_id>`. A missing or malformed
   key, or a missing `X-Machine`, is `401`; a malformed `X-Machine` is `400`.
-- `GET /v1` answers `{"relay": "tokenhog", "v": 1}`, for checking a relay URL.
+- `GET /v1` answers `{"relay": "tokenhog", "v": 1, "pow": {"bits": N, "day": D}}`, for checking
+  a relay URL and for the proof of work a new box needs. `D` is the UTC day number
+  (`floor(ms / 86400000)`).
 - Sealed data travels as standard base64 inside JSON. The relay never looks inside it.
-- Errors are `{"error": "<code>"}` with the HTTP status:
+- Errors are `{"error": "<code>"}` with the HTTP status. A `429` also carries `"until"` (ms since
+  the epoch) and a `Retry-After` header (seconds); come back no sooner.
 
   | Status | Code | Meaning |
   |---|---|---|
   | 400 | `bad_request` | Malformed |
   | 401 | `unauthorized` | Missing or wrong key |
+  | 403 | `pow` | `POST /v1/box` without a valid proof of work: `{"error": "pow", "bits", "day"}` |
   | 404 | `not_found` | |
   | 413 | `too_large` | |
   | 415 | `json_only` | A JSON body sent without `Content-Type: application/json` |
   | 409 | `conflict` | Already there (an invite request ID, an answer), or a key that has another role |
-  | 429 | `rate_limited` | |
+  | 429 | `rate_limited` | Too many calls from this address, or wrong keys for this box |
+  | 429 | `quota` | The box used its quota for the UTC day; `until` is the next midnight UTC |
+  | 429 | `busy` | The relay's daily budget is spent (for boxes of this age); `until` is the next midnight UTC |
+  | 503 | `unavailable` | The relay isn't set up to make boxes (no `BOX_SECRET`) |
   | 507 | `full` | The machine or box is at its cap: keep the data, try later |
 
   Anything else, including `500 {"error": "internal"}` and Cloudflare's own errors, means "try
@@ -120,31 +131,47 @@ This section is the contract between the relay and Tokenhog.
 
 | Call | Key | Body → response |
 |---|---|---|
-| `POST /v1/box` | none, limited per address (3 a day), from everyone (60 an hour) and in boxes alive (1,500) | `{"read_hash"}` → 201 `{"box"}`; `507` when the relay holds its maximum of boxes |
+| `POST /v1/box` | none: a proof of work, then limited per address (3 a day), from everyone (60 an hour) and in boxes alive (1,500) | `{"read_hash", "day", "nonce"}` → 201 `{"box"}`. `403 pow` without a valid proof, `409` if the box exists, `429` over a limit, `507` when the relay holds its maximum of boxes |
 | `DELETE /v1/box/{box}` | R | → 204. Deletes everything |
 | `PUT /v1/box/{box}/machines/{machine_id}` | R | `{"send_hash"}` → 204. Registers a machine, or changes its key |
 | `DELETE /v1/box/{box}/machines/{machine_id}` | R | → 204. Revokes it and drops its queued items and receipts |
 | `POST /v1/box/{box}/in` | S | `{"data"}` (sealed batch, ≤ 1 MiB decoded) → 201 `{"seq", "receipts": [{"seq", "data"}]}`. `seq` is the box's own counter |
 | `GET /v1/box/{box}/receipts` | S | → 200 `{"receipts": [{"seq", "data"}]}`. For a machine with nothing to send |
 | `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipt if its `seq ≤ upto`. Tokenhog 0.6 doesn't call it: a receipt is replaced by the next |
-| `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 1 MiB per response (always at least one item) |
+| `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 1 MiB and 100 items per response (always at least one item) |
 | `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and replaces each machine's receipt, in one transaction |
-| `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>, "e": <invite requests waiting>}` on connect and whenever either arrives. It answers the text `ping` with `pong`. It hibernates while idle |
+| `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>, "e": <invite requests waiting>}` on connect and whenever either arrives. It answers the text `ping` with `pong`; any other message closes the socket (`1008`). It hibernates while idle. Each upgrade counts as a call of the box |
+
+**Proof of work.** `nonce` is 1 to 32 lowercase hex characters, `day` is `D` from `GET /v1` or the
+day before, and `sha256("tokenhog-box:" + read_hash + ":" + day + ":" + nonce)` must start with at
+least `bits` zero bits. It's checked before any counter is touched. The box ID follows from
+`read_hash`, so one read key makes one box.
 
 **Limits, checked inside the Durable Object so they hold exactly:**
 - Per machine: 1 MiB of queued items and 100 items. Over that, `507`.
-- Per box: 32 machines; 2 MiB for waiting items, receipts and invite requests with their replies,
-  together; a database of at most 3 MiB. Over that, `507`. A `done` whose
+- Per box: 32 machines; 200 waiting items; 2 MiB for waiting items, receipts and invite requests
+  with their replies, together; a database of at most 3 MiB. Over that, `507`. A `done` whose
   receipts don't fit is refused whole: nothing is deleted.
-- Per box, 2,000 writes an hour (sends, `done`, acks, machine and invite changes), counted in
-  memory; over that, `429`.
+- **Quota per box and UTC day.** Every call counts 1 request plus the rows SQLite reports it read
+  and wrote (and 1 row written for each alarm it sets). A box younger than 7 days has 600 requests,
+  400 rows written and 40,000 rows read; an older one 2,000, 1,200 and 150,000. A call must fit with
+  its worst case before it runs; refused calls count too. Over that, `429 quota` until midnight
+  UTC. The counters are stored in one row, written when the box draws from the budget.
+- **Wrong keys** count separately: 100 a day per box (`401`), then `429 rate_limited` until
+  midnight UTC. They don't use the box's quota, so a stranger can't lock its owner out.
+- **The budget.** Boxes draw what they use from one daily budget for the relay, in grants of 30
+  requests, 20 rows written and 2,000 read. When it's spent, `429 busy` until midnight UTC. Boxes
+  younger than 7 days share at most 20% of it.
 - Receipts: at most 16 KiB each, one per machine: a new one replaces the last in place (one row
   written). A receipt says everything the hub has from the machine, so only the newest matters. A
   receipt for a machine that isn't registered is dropped.
 - Sequence numbers come from the clock (microseconds, or one more than the last), so no counter is
   written per batch. No indexes: a box holds a few dozen rows, and every index entry is another row
   written on Cloudflare's free plan.
-- Expiry: items and receipts older than 7 days are deleted by an alarm.
+- Expiry: an alarm deletes items and receipts 7 days after they were written (it runs when the
+  oldest one is due, and at least a minute apart).
+- Empty boxes: a box with no machine 48 hours after it was made deletes itself, and so does one that
+  hasn't received an item 14 days after it was made.
 - Abandoned boxes: a box whose hub hasn't called for 90 days deletes itself.
 - Every call from the hub updates "hub last seen" (written at most once a day).
 - At most 4 WebSockets per box; a new one closes the oldest.
@@ -160,24 +187,31 @@ guess per attempt, like anyone else; this is how magic-wormhole does it.
 
 | Call | Key | Body → response |
 |---|---|---|
-| `POST /v1/box/{box}/nameplate` | R | → 201 `{"nameplate"}`. The relay remembers which box owns it |
+| `POST /v1/box/{box}/nameplate` | R | → 201 `{"nameplate"}`. The relay remembers which box owns it. It counts against the box's quota (4 rows written), at most 20 a day per box (`429 quota`) |
 | `POST /v1/nameplate/{n}/{side}` | `side=hub`: R of the owning box; `side=joiner`: none | `{"data", "to"?}` (≤ 4 KiB decoded) → 201 `{"i"}`. `to`, hub side only: a joiner's tag (16 hex) |
-| `GET /v1/nameplate/{n}/{side}?after={i}` | as above | → 200 `{"msgs": [{"i", "data", "from"?}]}`. The messages the **other** side posted after `i`. The hub gets each joiner message's `from` tag; a joiner gets the hub messages addressed `to` it or to no one |
+| `GET /v1/nameplate/{n}/{side}?after={i}` | as above | → 200 `{"msgs": [{"i", "data", "from"?}]}`. The messages the **other** side posted after `i`. The hub gets each joiner message's `from` tag; a joiner gets the hub messages addressed `to` it or to no one. A joiner reading a nameplate that doesn't exist gets `{"msgs": []}`, like a live one with nothing new; the hub gets `404` |
 | `DELETE /v1/nameplate/{n}` | R of the owning box | → 204 |
 
-- **Joiner tags.** Anyone can post on the joiner side, so a stranger may post first. Each joining
-  address (IPv4, or IPv6 /64) gets a tag on that nameplate: 64 bits of a hash of the nameplate, its
-  creation time and the hashed address. Tags differ between nameplates, and say nothing about the
-  address. The hub sees which tag sent each message and can answer one joiner with `to`, so a
-  stranger's message doesn't spoil the real joiner's exchange. A hub that never sends `to` works as
-  before: every joiner sees all its messages.
-- At most 2 messages per joiner tag, 32 from the joiner side in all, and 64 from the hub side. Over
-  that `404`, as for an expired or deleted nameplate.
+- **Joiner tags.** Anyone can post on the joiner side, so a stranger may post first. A joiner sends
+  `X-Joiner: <16 hex>`, random and new for each attempt, on all its nameplate calls. Its tag is
+  `sha256(salt + ":" + joiner)[0:16 hex]`, where `salt` is 16 random bytes the relay keeps with the
+  nameplate. Without `X-Joiner` (older clients), the caller's hashed address (IPv4, or IPv6 /48)
+  stands in for it. Tags differ between nameplates and say nothing about the address, and one
+  joiner keeps its tag if its address changes. The hub sees which tag sent each message and can
+  answer one joiner with `to`, so a stranger's message doesn't spoil the real joiner's exchange. A
+  hub that never sends `to` works as before: every joiner sees all its messages. A malformed
+  `X-Joiner` is `400`.
+- At most 2 messages per joiner tag, 4 per address, 32 from the joiner side in all, and 64 from
+  the hub side. Over that `404`, as for an expired or deleted nameplate. A message for a nameplate
+  that doesn't exist is `404` and writes or counts nothing.
 - The hub side is limited per address like the joiner side, and a wrong hub key gets `404` like a
   nameplate that doesn't exist, so neither side can be used to find live nameplates.
-- A box holds at most 2 live nameplates; creating a third deletes the oldest.
-- The joiner side needs no key, so its calls are limited per address: 20 messages an hour, and 60
-  calls (reads and messages) a minute, so nameplates can't be scanned.
+- A box holds at most 2 live nameplates; creating a third deletes the oldest. An alarm deletes an
+  expired nameplate and its messages within a minute.
+- Per address: 20 joiner messages an hour (counted only on live nameplates, `429` with `until`),
+  1,500 nameplate calls a day (`429` until midnight UTC), and 60 calls a minute on any nameplate
+  route, `DELETE` included, so nameplates can't be scanned.
+- Nameplates draw from their own share of the budget (`429 busy` when it's spent).
 - **The exchange:**
   1. The joiner sends `{"t": "pake", "msg"}`.
   2. The hub answers `{"t": "pake", "msg"}`.
@@ -269,31 +303,34 @@ include hooks, which run commands, this channel must never carry settings themse
 ## Abuse and cost
 
 **Abuse controls:**
-- Creating boxes (3 a day) and joiner messages are limited per address (IPv4, or IPv6 /48), by a
-  small Durable Object per hashed address. Box creation is also capped for everyone together (60 an
-  hour) and in boxes alive (1,500, counted by one Durable Object), so the account's storage can't be
-  filled. A box that fails to start gives its place back.
-- Every call (per IPv4 or IPv6 /64), and nameplate calls on either side (per IPv4 or IPv6 /48), are
-  also limited per address with Cloudflare's rate limiting binding (300 and 60 a minute): counted in
-  memory, without storage.
+- Box IDs are signed (`BOX_SECRET`): a made-up ID never reaches a Durable Object.
+- Making a box takes a proof of work (28 bits by default, `POW_BITS`), checked before anything is
+  counted. Then 3 a day per address (IPv4, or IPv6 /48), counted by a small Durable Object per
+  hashed address that stores one key; 60 an hour from everyone; 1,500 alive, counted by one Durable
+  Object, so the account's storage can't be filled. A box that fails to start gives its place back.
+- Every box has a daily quota and draws from one daily budget for the relay (80% of the free
+  plan's allowance, `BUDGET_*`), with at most 20% for boxes younger than 7 days. See the mailbox
+  limits above.
+- Empty boxes delete themselves after 48 hours (no machine) or 14 days (no item).
+- Every call is limited to 120 a minute per IPv4 address or IPv6 /48, and nameplate calls to 60,
+  with Cloudflare's rate limiting binding: counted in memory, without storage, per location.
+- A `429` with `until` is remembered by the Worker (in memory, a bounded map), which answers it
+  itself until then.
 - The relay answers only at its own hostname (no workers.dev or preview address), so a zone
   rate-limiting rule sees every request.
-- Per box: a byte budget that covers receipts and invite requests too, a database ceiling, and an
-  hourly write allowance. Deleting nothing writes nothing.
 - JSON bodies need `Content-Type: application/json`, so a web page can't call the relay through its
   visitors' browsers (that needs a CORS preflight, which the relay never answers).
-- Size caps above.
-- The Worker rejects oversized bodies and malformed IDs before waking a mailbox.
+- Size caps above. The Worker rejects oversized bodies and malformed IDs before waking a mailbox.
 - Nothing is logged beyond Cloudflare's defaults.
+- Code can't protect Worker requests: Cloudflare counts them before the Worker runs. Only a WAF
+  rate-limiting rule (requests it blocks aren't counted) or the paid plan helps there.
 
 **Cloudflare free tier:**
-- **Limits:** 100k Worker requests a day, 100k Durable Object requests a day, 100k rows written a
-  day, 5 GB stored.
-- **Each user needs:** with the WebSocket design, a few hundred requests a day for one hub and two
-  machines. Rows written are tighter: about 15 per batch, so a machine sending all day writes about
-  1,500.
-- **So:** one person's own relay is free. On Free, the shared relay at `relay.tokenhog.dev` fits a
-  few dozen machines a day.
+- **Limits:** 100k Worker requests a day, 100k Durable Object requests a day (WebSocket messages
+  count 1 for 20), 100k rows written and 5M rows read a day, 5 GB stored.
+- **Each user needs:** with the WebSocket design, about 55 requests, 55 rows written and 1,500 rows
+  read a day for a hub and machines busy 8 hours.
+- **So:** one person's own relay is free, and the shared relay fits about a thousand active users.
 - **Beyond that:** the Workers Paid plan, $5 a month, covers far more (rows written are billed, not
   capped); raise `MAX_BOXES` with it. Until then, when a
   daily limit runs out, machines fall back to direct connections or keep their data locally.

@@ -164,13 +164,4 @@ describe("invites", () => {
       expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM enrolls").one().n).toBe(0);
     });
   });
-
-  it("works in a box made before invites existed", async () => {
-    const h = await newBox();
-    await runInDurableObject(boxStub(h.box), async (_i, state) => {
-      state.storage.sql.exec("DROP TABLE enrolls");
-    });
-    const E = await invite(h);
-    await ok(ask(h.box, E, hex(16)), 201);
-  });
 });

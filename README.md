@@ -15,7 +15,7 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 
 | The relay stores or sees | It never has |
 |---|---|
-| Random box and machine IDs | Your usage, prompts, project names or anything else Tokenhog collects |
+| Box IDs (derived from the read key's hash and signed by the relay) and random machine IDs | Your usage, prompts, project names or anything else Tokenhog collects |
 | SHA-256 hashes of the keys | The keys themselves, or the key that seals your data |
 | Sealed bytes, their sizes and when they arrive | Your pairing code |
 | The IP addresses that call it (as any web server does) | Your name, email or Claude account |
@@ -35,9 +35,11 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 - **Invites** let a machine join by itself. The relay keeps the hash of the invite's key, so only
   invite holders can leave a request. The request is sealed to the hub's public key and the answer
   to the machine's one-time key: the relay can read neither, and can't pose as the hub.
-- **Retention.** Items are deleted when the hub collects them, and after 7 days at the latest. A
-  machine has one receipt, replaced by the next, and deleted after 7 days. A box whose hub hasn't called for 90 days deletes itself. The Worker writes no logs of its
-  own.
+- **Retention.** Items are deleted when the hub collects them, and 7 days after they arrive at the
+  latest. A machine has one receipt, replaced by the next, and deleted 7 days after it was written.
+  Invite requests and answers last an hour, nameplates 10 minutes. A box with no machine 48 hours
+  after it was made, one that hasn't received a batch 14 days after it was made, and one whose hub
+  hasn't called for 90 days delete themselves. The Worker writes no logs of its own.
 
 ## Limits
 
@@ -45,17 +47,20 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 |---|---|
 | One sealed batch | 1 MiB |
 | Queued per machine | 1 MiB or 100 batches, then `507 full`: the machine keeps its data and tries later |
-| Per box | 32 machines; 2 MiB for waiting batches, receipts and invite requests together; a 3 MiB database; 2,000 writes an hour |
+| Per box | 32 machines; 200 waiting batches; 2 MiB for waiting batches, receipts and invite requests together; a 3 MiB database |
+| Per box, per UTC day | a box younger than 7 days: 600 calls, 400 rows written, 40,000 rows read; older: 2,000, 1,200 and 150,000. Then `429 quota` until midnight UTC |
+| Wrong keys | 100 calls a day per box, then `429` until midnight UTC; they don't count against the box's own quota |
 | Receipts | 16 KiB each, one per machine (each replaces the last) |
-| One collection page | 1 MiB (always at least one batch) |
-| New boxes | 3 a day per address, 60 an hour from everyone, 1,500 alive at once (`BOXES_PER_HOUR` and `MAX_BOXES` in `wrangler.toml`) |
-| Every call | 300 a minute per address |
-| Pairing | a nameplate lives 10 minutes; each joining address posts at most twice, 32 joiner and 64 hub messages in all; a box holds 2 at a time; 20 joiner messages an hour per address, and 60 nameplate calls a minute per address on either side |
-
-"Per address" means an IPv4 address, or an IPv6 /64; for new boxes, joiner messages and nameplate
-calls, an IPv6 /48 (a tunnel broker hands out whole /48s for free). JSON bodies must be sent as
-`application/json` (`415` otherwise), so a web page can't make its visitors' browsers call the relay.
+| One collection page | 1 MiB or 100 batches (always at least one batch) |
 | Invites | 4 KiB a request; per box 8 waiting and 16 kept, each kept an hour. Only invite holders can leave one |
+| New boxes | a proof of work (28 bits); 3 a day per address, 60 an hour from everyone, 1,500 alive at once |
+| Every call | 120 a minute per address |
+| Pairing | a nameplate lives 10 minutes; a box makes at most 20 a day and holds 2 at a time; 32 joiner and 64 hub messages per nameplate, 2 per joiner and 4 per address; 20 joiner messages an hour and 1,500 nameplate calls a day per address; 60 nameplate calls a minute per address on either side |
+
+"Per address" means an IPv4 address or an IPv6 /48 (a tunnel broker hands out whole /48s for free).
+JSON bodies must be sent as `application/json` (`415` otherwise), so a web page can't make its
+visitors' browsers call the relay. Every `429` says when to come back: `{"error", "until"}` (ms
+since the epoch) and a `Retry-After` header.
 
 The full API is in [PLAN.md](PLAN.md#relay-api-v1), the contract Tokenhog is built against.
 
@@ -77,24 +82,76 @@ npx wrangler login
 npm run deploy
 ```
 
+Before the first deploy, give the relay its secret for signing box IDs. Without it the relay makes
+no boxes (`503`) and answers `404` for every box:
+
+```sh
+openssl rand -hex 32 | npx wrangler secret put BOX_SECRET
+```
+
+Keep it: changing it makes every existing box unreachable (their hubs make new ones). For
+`npm run dev`, copy `.dev.vars.example` to `.dev.vars` (it's ignored by git).
+
+`wrangler.toml` has a few settings under `[vars]`:
+
+| Variable | Default | |
+|---|---|---|
+| `POW_BITS` | 28 | Proof of work for a new box: leading zero bits. Each bit doubles the work |
+| `BUDGET_REQUESTS` | 80000 | The most Durable Object requests the boxes may use in a UTC day |
+| `BUDGET_ROWS_WRITTEN` | 80000 | The same for rows written |
+| `BUDGET_ROWS_READ` | 4000000 | The same for rows read |
+
+The defaults are 80% of the free plan's daily allowance. On the paid plan, raise them along with
+`MAX_BOXES` (the rate limits and other caps are in `wrangler.toml` and `src/util.ts`).
+
 Then point your hub at it: `tokenhog relay enable https://your-relay-url`. The join line your hub
 shows carries the relay's address, so other machines follow it.
 
 ### What the free plan covers
 
-Cloudflare's free plan allows 100,000 Worker requests, 100,000 Durable Object requests and 100,000
-rows written a day, and 5 GB of storage. Tokenhog (0.6 and later) is built to fit a thousand users
-or more in that: machines send at most every 30 minutes while they're in use, the hub collects at
-most every 30 minutes and otherwise waits on a hibernating WebSocket, which costs nothing while
-idle. A batch costs three rows written (stored, deleted when collected, the machine's receipt
-replaced) and about two requests; there are no indexes or counters to update. A user whose
-machines are busy 8 hours a day makes about 50 requests and writes about 50 rows. If a daily
-allowance runs out, machines fall back to direct connections or keep their data until the next day.
+Cloudflare's free plan allows, each day, 100,000 Worker requests, 100,000 Durable Object requests
+(WebSocket messages count 1 for 20), 100,000 rows written and 5,000,000 rows read, and 5 GB of
+storage. Tokenhog (0.6 and later) is built to fit a thousand users or more in that: machines send at
+most every 30 minutes while they're in use, the hub collects at most every 30 minutes and otherwise
+waits on a hibernating WebSocket, which costs nothing while idle. A user whose machines are busy 8
+hours a day makes about 55 calls, writes about 55 rows and reads about 1,500. If an allowance runs
+out, machines fall back to direct connections or keep their data until the next day.
 
-The caps above keep one caller from using up the account: a box can't grow past 3 MiB, and
-`MAX_BOXES` × 3 MiB stays under the 5 GB. On the paid plan, raise `MAX_BOXES` to match its storage.
-For a public relay, also add a rate limiting rule for the hostname in the Cloudflare dashboard
-(Security › WAF): it stops a flood before it reaches the Worker, where every request counts.
+So that no one can use the allowance up for everyone:
+
+- **Quotas per box.** Every call is counted against its box: one request, plus the rows SQLite
+  reports it read and wrote. Before it runs, a call's worst case must fit the box's quota for the UTC
+  day (table above); refused calls count too. The counters are kept in one row of the box, written
+  only when the box draws from the budget, so restarting the box doesn't reset them.
+- **One budget for all.** Boxes draw their allowance from a single budget in small grants (30
+  requests, 20 rows written, 2,000 read), good for one UTC day; a box gives back what it didn't use
+  at its next draw. The budget stops at `BUDGET_*` (80% of the free plan). Boxes younger than 7
+  days share at most 20% of it, and nameplates their own small share, so a crowd of new boxes can't
+  starve the boxes people have used for weeks. When the budget is spent, calls get
+  `429 {"error": "busy", "until": <next midnight UTC>}`: machines keep their data, hubs try again
+  the next day.
+- **Signed box IDs.** A box ID is derived from the hash of the hub's read key and carries an HMAC
+  tag made with `BOX_SECRET`. The Worker checks the tag before anything else, so made-up IDs get
+  `404` without waking any Durable Object.
+- **Proof of work for new boxes.** `GET /v1` gives the difficulty and the day; making a box takes
+  about 2^28 SHA-256 hashes (several seconds on one core), checked before any counter is touched. With 3
+  boxes a day per address, 60 an hour in all and 1,500 alive, the storage can't be filled.
+- **Empty boxes go.** A box that has no machine 48 hours after it was made, or hasn't received a
+  batch in 14 days, deletes itself and gives its place back.
+- **Remembered refusals.** A `429` with a time to come back is remembered by the Worker, which
+  answers the same caller itself until then, without waking the Durable Object.
+
+The worst one address can do in a day is make 3 boxes and use their quotas (1,800 requests, 1,200
+rows written, 120,000 rows read), plus 1,500 nameplate calls. Using up the 20% for new boxes takes
+about 40 boxes, so 14 addresses; the rest of the budget is still there for older boxes.
+
+What code can't protect is the **Worker requests** themselves: Cloudflare counts each one before
+any code runs, and the rate limit above (120 a minute per address) is best effort, counted per
+Cloudflare location. A flood from many addresses can still use up the 100,000 a day; the relay then
+answers Cloudflare's own error until midnight UTC, and Tokenhog falls back as above. For a public
+relay, add a rate limiting rule for the hostname in the Cloudflare dashboard (Security › WAF): it
+stops a flood before it reaches the Worker, and requests it blocks aren't counted. Only the paid
+plan, where requests are billed instead of capped, removes the ceiling.
 
 ## Development
 
@@ -109,6 +166,8 @@ npm run dev           # a local relay at http://localhost:8787, no Cloudflare ac
 src/index.ts        the Worker: routing, validation, size limits, per-address limits
 src/box.ts          one Durable Object per box: the queue, receipts, caps, expiry, WebSocket
 src/nameplates.ts   short-lived nameplates for pairing across the internet
+src/budget.ts       the daily budget all boxes draw from, and each box's grant
+src/ids.ts          signed box IDs and the proof of work
 src/limiter.ts      per-address counters
 src/census.ts       how many boxes are alive
 src/util.ts         limits, validation and responses

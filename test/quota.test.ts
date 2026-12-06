@@ -1,0 +1,277 @@
+import { env } from "cloudflare:workers";
+import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { DAY, HOUR, LIMITS, ZERO, type Cost } from "../src/util";
+import { addMachine, age, blob, boxStub, call, code, hash, hex, inBox, newBox, ok, send, setMeta } from "./helpers";
+
+type Items = { items: { seq: number; machine: string; data: string }[]; more: boolean };
+const budget = () => env.BUDGET.get(env.BUDGET.idFromName("all"));
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const inBudget = <R>(f: (b: any) => R | Promise<R>) => runInDurableObject(budget(), f);
+const nextMidnight = () => (Math.floor(Date.now() / DAY) + 1) * DAY;
+
+describe("per-box quota", () => {
+  it("refuses a box over its daily quota with 429 quota until midnight, and the Worker repeats it itself", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    await ok(send(h, a, blob(1)), 201);
+    await inBox(h.box, (b) => {
+      b.used = { ...b.used, rw: LIMITS.quotaYoung.rw - 2 };
+    });
+    const res = await send(h, a, blob(1));
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({ error: "quota", until: nextMidnight() });
+    const ra = Number(res.headers.get("retry-after"));
+    expect(ra).toBeGreaterThan(0);
+    expect(ra).toBeLessThanOrEqual(86_400);
+    // the hub too: the quota is the box's
+    expect(await code(call("GET", `/v1/box/${h.box}/in`, { key: h.R }))).toEqual([429, "quota"]);
+    // from now on the Worker answers without waking the box
+    const req = await inBox(h.box, (b) => b.used.req);
+    for (let i = 0; i < 5; i++) expect(await code(send(h, a, blob(1)))).toEqual([429, "quota"]);
+    expect(await inBox(h.box, (b) => b.used.req)).toBe(req);
+  });
+
+  it("is stronger for a box older than a week", async () => {
+    const h = await newBox();
+    await addMachine(h);
+    await age(h.box, 8 * DAY);
+    await inBox(h.box, (b) => {
+      b.used = { ...b.used, rw: LIMITS.quotaYoung.rw + 100 };
+    });
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+  });
+
+  it("keeps its counters across a restart, counting the unspent grant as spent", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    // no grant left: the next call draws and stores the counters
+    await inBox(h.box, (b) => {
+      b.used = { req: 100, rw: 10, rr: 100 };
+      b.meter.grant = { ...ZERO };
+    });
+    await ok(send(h, a, blob(1)), 201);
+    const before = await inBox(h.box, (b) => ({ used: b.used, grant: b.meter.grant }));
+    expect(before.grant.req).toBeGreaterThan(0);
+    await evictDurableObject(boxStub(h.box));
+    // a fresh instance: what was used, plus what was left of the grant
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    const after = await inBox(h.box, (b) => b.used);
+    expect(after.req).toBeGreaterThanOrEqual(before.used.req + before.grant.req);
+    expect(after.rw).toBeGreaterThanOrEqual(before.used.rw);
+    // so evicting the box between calls doesn't reset its quota: it runs out sooner, not later
+    let served = 0;
+    for (;;) {
+      await evictDurableObject(boxStub(h.box));
+      const [s] = await code(call("GET", `/v1/box/${h.box}/receipts`, { key: a.S, machine: a.mid }));
+      if (s === 429) break;
+      expect(s).toBe(200);
+      served++;
+      expect(served).toBeLessThan((LIMITS.quotaYoung.req - 100) / LIMITS.grant.req + 1);
+    }
+    // nothing is stored per call: only when the box draws from the budget
+    const stored = await inBox(h.box, (_, state) => JSON.parse(String(state.storage.sql.exec("SELECT v FROM meta WHERE k = 'q'").one().v)));
+    expect(stored.req).toBeGreaterThan(LIMITS.quotaYoung.req - LIMITS.grant.req - 2);
+  });
+
+  it("gives strangers (wrong keys) their own small allowance, stored, without touching the owner's", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    const owner = await inBox(h.box, (b) => b.used.req);
+    for (let i = 0; i < LIMITS.strangersPerDay; i++) {
+      const [s] = await code(i % 2 ? call("GET", `/v1/box/${h.box}/in`, { key: hex(32) }) : send(h, { mid: a.mid, S: hex(32) }, blob(1)));
+      expect(s).toBe(401);
+    }
+    const res = await call("GET", `/v1/box/${h.box}/in`, { key: hex(32) });
+    expect(res.status).toBe(429);
+    expect((await res.json<{ until: number }>()).until).toBe(nextMidnight());
+    expect(await inBox(h.box, (b) => b.used.req)).toBe(owner);
+    // the owner still gets in
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    await ok(send(h, a, blob(1)), 201);
+    // after a restart, still used up
+    await evictDurableObject(boxStub(h.box));
+    expect((await code(call("GET", `/v1/box/${h.box}/in`, { key: hex(32) })))[0]).toBe(429);
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+  });
+
+  it("covers what every call really costs, even in a full box", async () => {
+    const h = await newBox();
+    await age(h.box, 8 * DAY);
+    const ms = [];
+    for (let i = 0; i < 32; i++) ms.push(await addMachine(h));
+    for (let i = 0; i < 200; i++) await ok(send(h, ms[i % 3], blob(10)), 201);
+    const E = hex(32);
+    await ok(call("PUT", `/v1/box/${h.box}/enroll`, { key: h.R, body: { enroll_hash: await hash(E) } }), 204);
+    for (let i = 0; i < 8; i++) await ok(call("POST", `/v1/box/${h.box}/enroll`, { key: E, body: { id: hex(16), data: blob(8) } }), 201);
+    const all = Object.fromEntries(ms.map((m) => [m.mid, "AAAA"]));
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: all } }), 204);
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: 0, receipts: all } }), 204);
+    // every kind of call, on a full box
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    expect(await code(send(h, ms[5], blob(1)))).toEqual([507, "full"]);
+    await ok(call("GET", `/v1/box/${h.box}/receipts`, { key: ms[0].S, machine: ms[0].mid }), 200);
+    await ok(call("POST", `/v1/box/${h.box}/receipts/ack`, { key: ms[0].S, machine: ms[0].mid, body: { upto: 0 } }), 204);
+    await ok(call("GET", `/v1/box/${h.box}/enrollments`, { key: h.R }), 200);
+    await ok(call("PUT", `/v1/box/${h.box}/machines/${ms[3].mid}`, { key: h.R, body: { send_hash: await hash(hex(32)) } }), 204);
+    await ok(call("DELETE", `/v1/box/${h.box}/machines/${ms[1].mid}`, { key: h.R }), 204);
+    const p = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: p.items.at(-1)!.seq, receipts: all } }), 204);
+    await ok(call("PUT", `/v1/box/${h.box}/enroll`, { key: h.R, body: { enroll_hash: await hash(hex(32)) } }), 204);
+    const over = await inBox(h.box, (b) => b.over as Cost);
+    expect(over.req).toBeLessThanOrEqual(0);
+    expect(over.rw).toBeLessThanOrEqual(0);
+    expect(over.rr).toBeLessThanOrEqual(0);
+    await ok(call("DELETE", `/v1/box/${h.box}`, { key: h.R }), 204);
+  });
+});
+
+describe("items", () => {
+  it("holds 200 items per box, and pages 100 at a time", async () => {
+    const h = await newBox();
+    await age(h.box, 8 * DAY);
+    const ms = [await addMachine(h), await addMachine(h), await addMachine(h)];
+    for (let i = 0; i < 200; i++) await ok(send(h, ms[i % 3], blob(1)), 201);
+    // each machine has room (67 of 100), the box doesn't
+    for (const m of ms) expect(await code(send(h, m, blob(1)))).toEqual([507, "full"]);
+    const p1 = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    expect([p1.items.length, p1.more]).toEqual([100, true]);
+    const p2 = await ok<Items>(call("GET", `/v1/box/${h.box}/in?after=${p1.items[99].seq}`, { key: h.R }), 200);
+    expect([p2.items.length, p2.more]).toEqual([100, false]);
+    await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: p1.items[99].seq } }), 204);
+    await ok(send(h, ms[0], blob(1)), 201);
+  });
+});
+
+describe("budget", () => {
+  it("never grants more than its ceilings, keeps new boxes to their share, and takes back what isn't used", async () => {
+    const b = env.BUDGET.get(env.BUDGET.idFromName("pools-test"));
+    const day = Math.floor(Date.now() / DAY);
+    const want = { req: 1000, rw: 1000, rr: 50_000 };
+    const one = { req: 1, rw: 1, rr: 1 };
+    let fromNew = { ...ZERO };
+    for (;;) {
+      const r = await b.draw("new", day, null, null, want, one);
+      if (!r.ok) {
+        expect(r.until).toBe(nextMidnight());
+        break;
+      }
+      fromNew = { req: fromNew.req + r.grant.req, rw: fromNew.rw + r.grant.rw, rr: fromNew.rr + r.grant.rr };
+    }
+    let t = await b.totals();
+    // 20% of the default ceilings, draws' own costs included
+    expect(t.pools.new.req).toBeLessThanOrEqual(LIMITS.budget.req * 0.2);
+    expect(t.pools.new.rw).toBeLessThanOrEqual(LIMITS.budget.rw * 0.2);
+    expect(t.pools.new.rw).toBeGreaterThan(LIMITS.budget.rw * 0.2 - 1000);
+    // older boxes still get theirs
+    const old = await b.draw("old", day, null, null, want, one);
+    expect(old.ok).toBe(true);
+    // give back unused grant: there's room again for a new box
+    const back = await b.draw("new", day, "new", { req: 500, rw: 500, rr: 50_000 }, { req: 10, rw: 10, rr: 10 }, { req: 10, rw: 10, rr: 10 });
+    expect(back.ok).toBe(true);
+    // and the whole relay stops at the ceiling
+    for (;;) {
+      const r = await b.draw("old", day, null, null, want, one);
+      if (!r.ok) break;
+    }
+    t = await b.totals();
+    // grants stop at the ceiling; each refusal is a request too (two so far), counted on top
+    expect(t.all.req).toBeLessThanOrEqual(LIMITS.budget.req + 2);
+    expect(t.all.rw).toBeLessThanOrEqual(LIMITS.budget.rw);
+    expect(t.all.rr).toBeLessThanOrEqual(LIMITS.budget.rr);
+    // a box that spent more than it was granted reports it: that counts too
+    const over = await b.draw("old", day, "old", { req: -5, rw: -5, rr: 0 }, one, one);
+    expect(over.ok).toBe(false);
+    // it's stored with every grant: a fresh instance knows
+    await evictDurableObject(b);
+    expect((await b.draw("old", day, null, null, one, one)).ok).toBe(false);
+  });
+
+  it("answers 429 busy to a new box when new boxes' share is spent, while older boxes go on", async () => {
+    const young = await newBox();
+    const older = await newBox();
+    await addMachine(young);
+    await addMachine(older);
+    await age(older.box, 8 * DAY);
+    const saved = await inBudget((b) => structuredClone(b.t));
+    try {
+      await inBudget((b) => {
+        b.t.pools.new = { ...LIMITS.budget };
+      });
+      for (const h of [young, older]) {
+        await inBox(h.box, (b) => {
+          b.meter.grant = { ...ZERO };
+        });
+      }
+      const res = await call("GET", `/v1/box/${young.box}/in`, { key: young.R });
+      expect(res.status).toBe(429);
+      expect(await res.json()).toEqual({ error: "busy", until: nextMidnight() });
+      expect(res.headers.get("retry-after")).toBeTruthy();
+      await ok(call("GET", `/v1/box/${older.box}/in`, { key: older.R }), 200);
+      // no new boxes either, and nothing is made
+      const R = hex(32);
+      const { proof } = await import("./helpers");
+      expect(await code(call("POST", "/v1/box", { body: await proof(await hash(R)), ip: "192.0.2.230" }))).toEqual([429, "busy"]);
+    } finally {
+      await inBudget((b) => {
+        const now = b.t;
+        b.t = { ...now, pools: { ...now.pools, new: saved.pools.new } };
+      });
+    }
+  });
+});
+
+describe("empty boxes", () => {
+  const census = () => env.CENSUS.get(env.CENSUS.idFromName("all"));
+
+  it("sets an alarm for 48 hours after it's made, and deletes a box with no machine then", async () => {
+    const h = await newBox();
+    const at = await inBox(h.box, (_, state) => state.storage.getAlarm());
+    expect(Math.abs(at! - (Date.now() + LIMITS.emptyMs))).toBeLessThan(60_000);
+    const n = await census().count();
+    await age(h.box, LIMITS.emptyMs + HOUR);
+    await runDurableObjectAlarm(boxStub(h.box));
+    expect(await code(call("GET", `/v1/box/${h.box}/in`, { key: h.R }))).toEqual([404, "not_found"]);
+    expect(await census().count()).toBe(n - 1);
+  });
+
+  it("keeps a box with a machine past 48 hours, and deletes it if it never gets a batch in 14 days", async () => {
+    const h = await newBox();
+    await addMachine(h);
+    await age(h.box, LIMITS.emptyMs + HOUR);
+    await runDurableObjectAlarm(boxStub(h.box));
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    // the next look is at 14 days
+    const at = await inBox(h.box, (_, state) => state.storage.getAlarm());
+    expect(Math.abs(at! - (Date.now() - LIMITS.emptyMs - HOUR + LIMITS.unfedMs))).toBeLessThan(60_000);
+    await age(h.box, LIMITS.unfedMs + HOUR);
+    await runDurableObjectAlarm(boxStub(h.box));
+    expect(await code(call("GET", `/v1/box/${h.box}/in`, { key: h.R }))).toEqual([404, "not_found"]);
+  });
+
+  it("keeps a box that has received a batch, and wakes when its oldest item expires", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    await ok(send(h, a, blob(1)), 201);
+    await age(h.box, LIMITS.unfedMs + HOUR);
+    await setMeta(h.box, "seen", Date.now());
+    await runDurableObjectAlarm(boxStub(h.box));
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    const { ts, at } = await inBox(h.box, async (_, state) => ({
+      ts: state.storage.sql.exec<{ ts: number }>("SELECT MIN(ts) AS ts FROM items").one().ts,
+      at: await state.storage.getAlarm(),
+    }));
+    expect(Math.abs(at! - (ts + LIMITS.expiryMs))).toBeLessThan(60_000);
+  });
+
+  it("deletes a box made before IDs were signed at its next alarm", async () => {
+    const h = await newBox();
+    await addMachine(h);
+    await inBox(h.box, (b, state) => {
+      state.storage.sql.exec("DELETE FROM meta WHERE k = 'created'");
+      b.meta.delete("created");
+    });
+    await runDurableObjectAlarm(boxStub(h.box));
+    expect(await code(call("GET", `/v1/box/${h.box}/in`, { key: h.R }))).toEqual([404, "not_found"]);
+  });
+});

@@ -35,20 +35,42 @@ class_name = "Census"
 tag = "v2"
 new_sqlite_classes = ["Census"]
 
-# Per-address caps counted in memory at each Cloudflare location (no storage, no Durable Object):
-# every /v1 call, and a joiner's nameplate calls, which need no key.
+# the relay's daily budget, shared by every box (see README, "What the free plan covers")
+[[durable_objects.bindings]]
+name = "BUDGET"
+class_name = "Budget"
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["Budget"]
+
+# Per-address caps (an IPv4 address or an IPv6 /48) counted in memory at each Cloudflare location
+# (no storage, no Durable Object): every /v1 call, and nameplate calls on either side. A hub
+# collecting reads up to 8 pages and confirms once; a joiner polls about every 2 seconds.
 [[ratelimits]]
 name = "RATE"
 namespace_id = "1001"
-simple = { limit = 300, period = 60 }
+simple = { limit = 120, period = 60 }
 
 [[ratelimits]]
 name = "PLATE"
 namespace_id = "1002"
 simple = { limit = 60, period = 60 }
 
+# BOX_SECRET signs box IDs. It is a secret, not a variable: set it once with
+#   npx wrangler secret put BOX_SECRET
+# (any long random string, e.g. `openssl rand -hex 32`). Without it the relay makes no boxes.
+# For `npm run dev`, copy .dev.vars.example to .dev.vars.
+
 [vars]
 # new boxes per hour from everyone together, and boxes alive at once (each box holds at most
 # 3 MiB, so MAX_BOXES x 3 MiB must fit the account's storage: 5 GB on the free plan)
 BOXES_PER_HOUR = "60"
 MAX_BOXES = "1500"
+# proof of work for a new box, in leading zero bits of SHA-256 (each bit doubles the work)
+POW_BITS = "28"
+# the relay's daily ceilings: 80% of the free plan's 100,000 Durable Object requests, 100,000 rows
+# written and 5,000,000 rows read. On the paid plan, raise them.
+BUDGET_REQUESTS = "80000"
+BUDGET_ROWS_WRITTEN = "80000"
+BUDGET_ROWS_READ = "4000000"
