@@ -133,14 +133,14 @@ async function route(req: Request, env: Env): Promise<Response> {
   const ip = req.headers.get("cf-connecting-ip");
 
   if (url.pathname === "/" && m === "GET") {
-    return new Response("Tokenhog relay. https://github.com/Igor-G/tokenhog-relay\n", {
+    return new Response("Quotavore relay. https://github.com/Igor-G/quotavore-relay\n", {
       headers: { "content-type": "text/plain" },
     });
   }
   if (p[0] !== "v1") return err(404);
   // before anything wakes a Durable Object: a cheap per-address cap on everything
   if (!(await rated(env.RATE, ip))) return err(429);
-  if (p.length === 1 && m === "GET") return json({ relay: "tokenhog", v: 1, pow: { bits: powBits(env), day: utcDay() } });
+  if (p.length === 1 && m === "GET") return json({ relay: "quotavore", v: 1, pow: { bits: powBits(env), day: utcDay() } });
 
   if (p[1] === "box") {
     if (p.length === 2 && m === "POST") return createBox(req, env);

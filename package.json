@@ -1,8 +1,8 @@
 {
-  "name": "tokenhog-relay",
+  "name": "quotavore-relay",
   "version": "0.1.0",
   "private": true,
-  "description": "A sealed mailbox for Tokenhog machines that can't reach each other directly",
+  "description": "A sealed mailbox for Quotavore machines that can't reach each other directly",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {

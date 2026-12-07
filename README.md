@@ -1,6 +1,6 @@
-# Tokenhog relay
+# Quotavore relay
 
-A small mailbox that lets [Tokenhog](https://github.com/Igor-G/tokenhog) machines send their usage to
+A small mailbox that lets [Quotavore](https://github.com/Igor-G/quotavore) machines send their usage to
 your main machine when they can't reach it directly: a laptop on another network, a cloud sandbox, a
 server elsewhere.
 
@@ -9,13 +9,13 @@ leaves a sealed receipt for each machine. The relay never sees inside: everythin
 machine that sent it, with a key only that machine and your hub have.
 
 It runs as a Cloudflare Worker with Durable Objects. The official relay is at
-`https://relay.tokenhog.dev`; you can run your own on Cloudflare's free plan with one command.
+`https://relay.quotavore.dev`; you can run your own on Cloudflare's free plan with one command.
 
 ## What the relay sees and what it doesn't
 
 | The relay stores or sees | It never has |
 |---|---|
-| Box IDs (derived from the read key's hash and signed by the relay) and random machine IDs | Your usage, prompts, project names or anything else Tokenhog collects |
+| Box IDs (derived from the read key's hash and signed by the relay) and random machine IDs | Your usage, prompts, project names or anything else Quotavore collects |
 | SHA-256 hashes of the keys | The keys themselves, or the key that seals your data |
 | Sealed bytes, their sizes and when they arrive | Your pairing code |
 | The IP addresses that call it (as any web server does) | Your name, email or Claude account |
@@ -62,19 +62,19 @@ JSON bodies must be sent as `application/json` (`415` otherwise), so a web page 
 visitors' browsers call the relay. Every `429` says when to come back: `{"error", "until"}` (ms
 since the epoch) and a `Retry-After` header.
 
-The full API is in [PLAN.md](PLAN.md#relay-api-v1), the contract Tokenhog is built against.
+The full API is in [PLAN.md](PLAN.md#relay-api-v1), the contract Quotavore is built against.
 
 ## Run your own
 
 You need a Cloudflare account (the free plan is enough) and Node.js 22 or later.
 
 ```sh
-git clone https://github.com/Igor-G/tokenhog-relay && cd tokenhog-relay
+git clone https://github.com/Igor-G/quotavore-relay && cd quotavore-relay
 npm ci
 ```
 
 In `wrangler.toml`, change the `routes` line to a hostname on a domain in your own Cloudflare
-account. To run it at `https://tokenhog-relay.<your-subdomain>.workers.dev` instead, delete the
+account. To run it at `https://quotavore-relay.<your-subdomain>.workers.dev` instead, delete the
 `routes` line and set `workers_dev = true`.
 
 ```sh
@@ -104,14 +104,14 @@ Keep it: changing it makes every existing box unreachable (their hubs make new o
 The defaults are 80% of the free plan's daily allowance. On the paid plan, raise them along with
 `MAX_BOXES` (the rate limits and other caps are in `wrangler.toml` and `src/util.ts`).
 
-Then point your hub at it: `tokenhog relay enable https://your-relay-url`. The join line your hub
+Then point your hub at it: `quotavore relay enable https://your-relay-url`. The join line your hub
 shows carries the relay's address, so other machines follow it.
 
 ### What the free plan covers
 
 Cloudflare's free plan allows, each day, 100,000 Worker requests, 100,000 Durable Object requests
 (WebSocket messages count 1 for 20), 100,000 rows written and 5,000,000 rows read, and 5 GB of
-storage. Tokenhog (0.6 and later) is built to fit a thousand users or more in that: machines send at
+storage. Quotavore (0.6 and later) is built to fit a thousand users or more in that: machines send at
 most every 30 minutes while they're in use, the hub collects at most every 30 minutes and otherwise
 waits on a hibernating WebSocket, which costs nothing while idle. A user whose machines are busy 8
 hours a day makes about 55 calls, writes about 55 rows and reads about 1,500. If an allowance runs
@@ -151,7 +151,7 @@ budget is still there for older boxes.
 What code can't protect is the **Worker requests** themselves: Cloudflare counts each one before
 any code runs, and the rate limit above (120 a minute per address) is best effort, counted per
 Cloudflare location. A flood from many addresses can still use up the 100,000 a day; the relay then
-answers Cloudflare's own error until midnight UTC, and Tokenhog falls back as above. For a public
+answers Cloudflare's own error until midnight UTC, and Quotavore falls back as above. For a public
 relay, add a rate limiting rule for the hostname in the Cloudflare dashboard (Security › WAF): it
 stops a flood before it reaches the Worker, and requests it blocks aren't counted. Only the paid
 plan, where requests are billed instead of capped, removes the ceiling.

@@ -1,28 +1,28 @@
-# Tokenhog relay: protocol plan
+# Quotavore relay: protocol plan
 
 Status: decisions made (see below). Nothing here is built yet.
 
 ## Decisions
 
-1. **Hosting:** Cloudflare Workers + Durable Objects on the free plan, at `relay.tokenhog.dev`
-   (a Workers custom domain; the `tokenhog.dev` zone is on Cloudflare).
+1. **Hosting:** Cloudflare Workers + Durable Objects on the free plan, at `relay.quotavore.dev`
+   (a Workers custom domain; the `quotavore.dev` zone is on Cloudflare).
 2. **The relay is the main way to send.** Direct connections to the hub stay as the fallback, and
    for pairing on the same network.
 3. **Personal use only for now.** No team features.
 4. **No full history over the relay:** a new machine sends at most its last 3 days. Older history
    stays on that machine.
-5. **Address:** `https://relay.tokenhog.dev`. Machines learn it from sealed hub messages, so it can
+5. **Address:** `https://relay.quotavore.dev`. Machines learn it from sealed hub messages, so it can
    change later without breaking anything.
 
 ## Goal
 
-Let a Tokenhog machine send its usage to its hub when the two can't reach each other directly:
+Let a Quotavore machine send its usage to its hub when the two can't reach each other directly:
 different networks, cloud sandboxes, a laptop on the road. The data passes through the relay and is
 held there until the hub collects it. The relay is trusted with availability only.
 - **It can't read or change data.** Everything is sealed end-to-end with the keys from pairing, as today.
 - **It never learns who you are.** There are no accounts, emails or names.
 - **What it can do:** see sizes, timing and IP addresses, and refuse, delay or drop messages.
-  Tokenhog notices a dropped batch, because the hub refuses the batch after it (each batch says
+  Quotavore notices a dropped batch, because the hub refuses the batch after it (each batch says
   where it starts and ends), and sends it again.
 
 The relay is the main path. Direct connections to the hub stay as the fallback: for example when
@@ -37,7 +37,7 @@ unreachable.
 
 ## Sizes this is designed for
 
-Tokenhog ships counts (tokens, models, timings, tool names and sizes), never prompts or outputs.
+Quotavore ships counts (tokens, models, timings, tool names and sizes), never prompts or outputs.
 - **Daily volume:** heavy use is a few MB a day raw, a few hundred KB compressed.
 - **First sync:** a machine's whole history can be tens of MB compressed.
 - **What the relay normally holds:** next to nothing, because a hub that's awake collects within
@@ -47,7 +47,7 @@ Tokenhog ships counts (tokens, models, timings, tool names and sizes), never pro
 
 | Piece | Where | What it is |
 |---|---|---|
-| Relay | new repo `tokenhog-relay` | A Cloudflare Worker (HTTP front door) plus one Durable Object per hub (the mailbox), in TypeScript |
+| Relay | new repo `quotavore-relay` | A Cloudflare Worker (HTTP front door) plus one Durable Object per hub (the mailbox), in TypeScript |
 | Relay transport | this repo, `ship.rs` / `hub.rs` | A second way to send and collect, next to direct HTTP |
 | Internet pairing | both | Short codes that meet on the relay instead of the local network |
 
@@ -73,7 +73,7 @@ All of these are derived or random. None is a name.
 ## Messages
 
 The sealing format is unchanged: XChaCha20-Poly1305, with AAD from `wire::aad(kind, machine_id)`.
-Three changes in Tokenhog:
+Three changes in Quotavore:
 
 1. **Compress before sealing.** Add `"enc": "zstd"` to the sealed envelope. Sealed bytes don't
    compress, and today's batches don't compress before sealing. This helps direct connections too.
@@ -89,7 +89,7 @@ Three changes in Tokenhog:
 
 ## Relay API (v1)
 
-This section is the contract between the relay and Tokenhog.
+This section is the contract between the relay and Quotavore.
 
 **Conventions**
 - IDs and keys are lowercase hex. A `box` is 32 hex characters (128 bits), a `machine_id` 16
@@ -102,7 +102,7 @@ This section is the contract between the relay and Tokenhog.
 - The key goes in `Authorization: Bearer <key_hex>`. The read key `R` belongs to the hub; the send
   key `S` belongs to one machine and comes with `X-Machine: <machine_id>`. A missing or malformed
   key, or a missing `X-Machine`, is `401`; a malformed `X-Machine` is `400`.
-- `GET /v1` answers `{"relay": "tokenhog", "v": 1, "pow": {"bits": N, "day": D}}`, for checking
+- `GET /v1` answers `{"relay": "quotavore", "v": 1, "pow": {"bits": N, "day": D}}`, for checking
   a relay URL and for the proof of work a new box needs. `D` is the UTC day number
   (`floor(ms / 86400000)`).
 - Sealed data travels as standard base64 inside JSON. The relay never looks inside it.
@@ -137,13 +137,13 @@ This section is the contract between the relay and Tokenhog.
 | `DELETE /v1/box/{box}/machines/{machine_id}` | R | → 204. Revokes it and drops its queued items and receipts |
 | `POST /v1/box/{box}/in` | S | `{"data"}` (sealed batch, ≤ 1 MiB decoded) → 201 `{"seq", "receipts": [{"seq", "data"}]}`. `seq` is the box's own counter |
 | `GET /v1/box/{box}/receipts` | S | → 200 `{"receipts": [{"seq", "data"}]}`. For a machine with nothing to send |
-| `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipt if its `seq ≤ upto`. Tokenhog 0.6 doesn't call it: a receipt is replaced by the next |
+| `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipt if its `seq ≤ upto`. Quotavore 0.6 doesn't call it: a receipt is replaced by the next |
 | `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 1 MiB and 100 items per response (always at least one item) |
 | `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and replaces each machine's receipt, in one transaction |
 | `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>, "e": <invite requests waiting>}` on connect and whenever either arrives. It answers the text `ping` with `pong`; any other message closes the socket (`1008`). It hibernates while idle. Each upgrade counts as a call of the box |
 
 **Proof of work.** `nonce` is 1 to 32 lowercase hex characters, `day` is `D` from `GET /v1` or the
-day before, and `sha256("tokenhog-box:" + read_hash + ":" + day + ":" + nonce)` must start with at
+day before, and `sha256("quotavore-box:" + read_hash + ":" + day + ":" + nonce)` must start with at
 least `bits` zero bits. It's checked before any counter is touched. The box ID follows from
 `read_hash`, so one read key makes one box.
 
@@ -225,7 +225,7 @@ guess per attempt, like anyone else; this is how magic-wormhole does it.
 
 ### Invites, for machines that join by themselves
 
-The hub can give out an invite (in Tokenhog, a private skill on the user's claude.ai account). It
+The hub can give out an invite (in Quotavore, a private skill on the user's claude.ai account). It
 holds a secret `E` and the hub's X25519 public key. The invite key is `hex(derive("relay-enroll", E))`,
 and the relay stores its hash, like other keys. A machine with the invite leaves one sealed request
 under a random ID; the hub answers under the same ID. The request is sealed to the hub's public key
@@ -250,13 +250,13 @@ and the answer to the machine's one-time key, so the relay can read neither.
 - The WebSocket message also says how many requests wait: `{"n", "e"}`.
 - A box without an invite answers `401` to the invite calls; one that doesn't exist, `404`.
 
-### What Tokenhog puts inside the sealed data
+### What Quotavore puts inside the sealed data
 
-- **Batches:** a machine → hub batch is sealed with `machine_key`, AAD `tokenhog-v1:ingest:<machine_id>`.
+- **Batches:** a machine → hub batch is sealed with `machine_key`, AAD `quotavore-v1:ingest:<machine_id>`.
   The plaintext is the existing envelope `{"ts", "body"}` with `body.batch` added, compressed with
   zstd. A plaintext that starts with `{` is uncompressed JSON. Anything else is a zstd frame.
 - **Receipts:** a hub → machine receipt is sealed with `machine_key`, AAD
-  `tokenhog-v1:ingest-ok:<machine_id>`. It carries `{"batches": [...], "urls": [...], "relay": {...}}`.
+  `quotavore-v1:ingest-ok:<machine_id>`. It carries `{"batches": [...], "urls": [...], "relay": {...}}`.
 - **Freshness:** a relayed batch is accepted at any age. The hub ignores a `batch` that isn't higher
   than the last one it imported from that machine.
 
@@ -270,7 +270,7 @@ machine.
 **How often machines send:** at most every 30 minutes while there's something new. The hub
 collects at most every 30 minutes, so batches that arrive meanwhile are collected together.
 
-## How Tokenhog chooses where to send
+## How Quotavore chooses where to send
 
 For each batch:
 1. **The relay first.**
@@ -280,7 +280,7 @@ For each batch:
 
 The hub runs both: its direct HTTP server, and a relay client while a box exists.
 
-**Sandboxes:** an optional SessionEnd hook (`tokenhog flush --relay`) sends what that session used
+**Sandboxes:** an optional SessionEnd hook (`quotavore flush --relay`) sends what that session used
 before the sandbox stops.
 
 ## Later: applying recommendations on other machines
@@ -292,11 +292,11 @@ include hooks, which run commands, this channel must never carry settings themse
 
 - **Off by default.** It's turned on separately on each machine ("let my main machine apply
   recommendations here").
-- **Only Tokenhog's own recommendation IDs travel.** The machine rebuilds the change from its own
+- **Only Quotavore's own recommendation IDs travel.** The machine rebuilds the change from its own
   rules and its own data. The hub never sends file paths, values or commands. If the machine doesn't
   find that recommendation in its own data, it refuses.
 - **Recorded and undoable on that machine,** with a note saying which hub asked. Undo stays local.
-- **Sessions with no Tokenhog inside** (Claude Code on the web, short-lived sandboxes) are out of
+- **Sessions with no Quotavore inside** (Claude Code on the web, short-lived sandboxes) are out of
   reach. For those, a recommendation can offer to write the project's committed
   `.claude/settings.json` instead, which travels with the repository.
 
@@ -339,7 +339,7 @@ include hooks, which run commands, this channel must never carry settings themse
 
 ## Build order
 
-1. **Tokenhog prep, useful without a relay:**
+1. **Quotavore prep, useful without a relay:**
    - zstd before sealing;
    - `batch` counters and asynchronous receipts behind a transport interface;
    - a separate freshness rule for relayed messages.
@@ -347,13 +347,13 @@ include hooks, which run commands, this channel must never carry settings themse
    - the Worker and Durable Object, the API above, caps and alarms;
    - tests with Miniflare;
    - a one-command deploy.
-3. **The relay transport in Tokenhog:**
-   - `tokenhog relay enable [URL]` on the hub creates the box;
+3. **The relay transport in Quotavore:**
+   - `quotavore relay enable [URL]` on the hub creates the box;
    - pairing replies carry it;
    - the shipper falls back to it.
 4. **Internet pairing** with nameplates, in the CLI, the app and the join skill.
 5. **Sandboxes:** `relay: always`, the SessionEnd flush, and documentation.
-6. **Threat model and self-hosting guide** in both READMEs. Update Tokenhog's privacy section:
+6. **Threat model and self-hosting guide** in both READMEs. Update Quotavore's privacy section:
    sealed data now passes through the relay.
 
 ## Still open

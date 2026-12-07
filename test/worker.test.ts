@@ -8,10 +8,10 @@ const today = () => Math.floor(Date.now() / 86_400_000);
 
 describe("front door", () => {
   it("says what it is", async () => {
-    expect(await ok(call("GET", "/v1"), 200)).toEqual({ relay: "tokenhog", v: 1, pow: { bits: 8, day: today() } });
+    expect(await ok(call("GET", "/v1"), 200)).toEqual({ relay: "quotavore", v: 1, pow: { bits: 8, day: today() } });
     const res = await call("GET", "/");
     expect(res.status).toBe(200);
-    expect(await res.text()).toContain("Tokenhog relay");
+    expect(await res.text()).toContain("Quotavore relay");
   });
 
   it("creates boxes with signed IDs from the read hash, three a day per address", async () => {

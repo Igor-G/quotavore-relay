@@ -56,13 +56,13 @@ function zeroBits(d: Uint8Array): number {
 }
 
 /**
- * The proof: sha256("tokenhog-box:" + read_hash + ":" + day + ":" + nonce) starts with `bits` zero
+ * The proof: sha256("quotavore-box:" + read_hash + ":" + day + ":" + nonce) starts with `bits` zero
  * bits, `day` being today's or yesterday's UTC day number and `nonce` 1 to 32 lowercase hex.
  */
 export async function powOk(readHash: unknown, day: unknown, nonce: unknown, bits: number, now = Date.now()): Promise<boolean> {
   if (!isKey(readHash) || typeof nonce !== "string" || !/^[0-9a-f]{1,32}$/.test(nonce)) return false;
   const today = utcDay(now);
   if (day !== today && day !== today - 1) return false;
-  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(`tokenhog-box:${readHash}:${day}:${nonce}`)));
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(`quotavore-box:${readHash}:${day}:${nonce}`)));
   return zeroBits(d) >= bits;
 }

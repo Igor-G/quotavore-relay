@@ -77,7 +77,7 @@ export function zeroBits(h: string): number {
 export async function proof(read_hash: string, bits = 8, day = Math.floor(Date.now() / 86_400_000), fail = false) {
   for (let i = 0; ; i++) {
     const nonce = i.toString(16);
-    const good = zeroBits(await hash(`tokenhog-box:${read_hash}:${day}:${nonce}`)) >= bits;
+    const good = zeroBits(await hash(`quotavore-box:${read_hash}:${day}:${nonce}`)) >= bits;
     if (good !== fail) return { read_hash, day, nonce };
   }
 }
