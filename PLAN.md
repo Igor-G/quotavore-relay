@@ -4,14 +4,14 @@ Status: decisions made (see below). Nothing here is built yet.
 
 ## Decisions
 
-1. **Hosting:** Cloudflare Workers + Durable Objects on the free plan, at `relay.quotavore.dev`
-   (a Workers custom domain; the `quotavore.dev` zone is on Cloudflare).
+1. **Hosting:** Cloudflare Workers + Durable Objects on the free plan, at `relay.quotavore.com`
+   (a Workers custom domain; the `quotavore.com` zone is on Cloudflare).
 2. **The relay is the main way to send.** Direct connections to the hub stay as the fallback, and
    for pairing on the same network.
 3. **Personal use only for now.** No team features.
 4. **No full history over the relay:** a new machine sends at most its last 3 days. Older history
    stays on that machine.
-5. **Address:** `https://relay.quotavore.dev`. Machines learn it from sealed hub messages, so it can
+5. **Address:** `https://relay.quotavore.com`. Machines learn it from sealed hub messages, so it can
    change later without breaking anything.
 
 ## Goal

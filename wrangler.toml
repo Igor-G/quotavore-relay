@@ -1,12 +1,12 @@
 name = "quotavore-relay"
 main = "src/index.ts"
 compatibility_date = "2026-11-20"
-# only at relay.quotavore.dev, where the zone's rate-limiting rule applies; no workers.dev address
+# only at relay.quotavore.com, where the zone's rate-limiting rule applies; no workers.dev address
 workers_dev = false
 preview_urls = false
 
 # The official relay. To run your own, change or remove this line (see README).
-routes = [{ pattern = "relay.quotavore.dev", custom_domain = true }]
+routes = [{ pattern = "relay.quotavore.com", custom_domain = true }]
 
 [observability]
 enabled = false

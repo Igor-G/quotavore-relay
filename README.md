@@ -9,7 +9,7 @@ leaves a sealed receipt for each machine. The relay never sees inside: everythin
 machine that sent it, with a key only that machine and your hub have.
 
 It runs as a Cloudflare Worker with Durable Objects. The official relay is at
-`https://relay.quotavore.dev`; you can run your own on Cloudflare's free plan with one command.
+`https://relay.quotavore.com`; you can run your own on Cloudflare's free plan with one command.
 
 ## What the relay sees and what it doesn't
 
