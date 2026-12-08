@@ -49,7 +49,7 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 | Queued per machine | 1 MiB or 100 batches, then `507 full`: the machine keeps its data and tries later |
 | Per box | 32 machines; 200 waiting batches; 2 MiB for waiting batches, receipts and invite requests together; a 3 MiB database |
 | Per box, per UTC day | a box younger than 7 days: 600 calls, 400 rows written, 40,000 rows read; older: 2,000, 1,200 and 150,000. Then `429 quota` until midnight UTC |
-| Wrong keys | 100 calls a day per box, then `429` until midnight UTC; they don't count against the box's own quota |
+| Wrong keys | 100 calls a day per box, then `429` until midnight UTC; they don't count against the box's own quota. After that, the Worker lets a key it hasn't seen work on the box reach it at most once every 10 seconds (keys that have worked pass at once), so made-up keys don't keep waking it |
 | Receipts | 16 KiB each, one per machine (each replaces the last) |
 | One collection page | 1 MiB or 100 batches (always at least one batch) |
 | Invites | 4 KiB a request; per box 8 waiting and 16 kept, each kept an hour. Only invite holders can leave one |

@@ -158,7 +158,11 @@ least `bits` zero bits. It's checked before any counter is touched. The box ID f
   its worst case before it runs; refused calls count too. Over that, `429 quota` until midnight
   UTC. The counters are stored in one row, written when the box draws from the budget.
 - **Wrong keys** count separately: 100 a day per box (`401`), then `429 rate_limited` until
-  midnight UTC. They don't use the box's quota, so a stranger can't lock its owner out.
+  midnight UTC. They don't use the box's quota, so a stranger can't lock its owner out. Each
+  refusal would still wake the box, and each key is remembered on its own, so once the box says
+  its allowance is spent the Worker remembers that for the box: a key it hasn't seen work there
+  gets through at most once every 10 seconds (`strangerWait`), and one that has worked passes at
+  once. The owner is never shut out for the day, at worst made to wait a few seconds.
 - **The budget.** Boxes draw what they use from one daily budget for the relay, in grants of 30
   requests, 20 rows written and 2,000 read. When it's spent, `429 busy` until midnight UTC. Boxes
   younger than 7 days share at most 20% of it.

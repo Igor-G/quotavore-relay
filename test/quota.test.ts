@@ -95,6 +95,46 @@ describe("per-box quota", () => {
     await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
   });
 
+  it("once strangers are spent, made-up keys stop waking the box, and the owner still gets in", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    await ok(send(h, a, blob(1)), 201);
+    for (let i = 0; i < LIMITS.strangersPerDay; i++) expect((await code(call("GET", `/v1/box/${h.box}/in`, { key: hex(32) })))[0]).toBe(401);
+    // the box says the allowance is spent once; then one new key gets through each 10 s, the
+    // rest wait without waking it
+    expect((await code(call("GET", `/v1/box/${h.box}/in`, { key: hex(32) })))[0]).toBe(429);
+    expect((await code(call("GET", `/v1/box/${h.box}/in`, { key: hex(32) })))[0]).toBe(429);
+    const before = await inBox(h.box, (b) => b.bad);
+    const woke = async () => (await inBox(h.box, (b) => b.meter.grant.req));
+    const g = await woke();
+    for (let i = 0; i < 20; i++) {
+      const res = await call(i % 2 ? "GET" : "POST", i % 2 ? `/v1/box/${h.box}/in` : `/v1/box/${h.box}/enroll`, { key: hex(32), body: i % 2 ? undefined : { id: hex(16), data: "AAAA" } });
+      expect(res.status).toBe(429);
+      expect(Number(res.headers.get("retry-after"))).toBeLessThanOrEqual(10);
+    }
+    expect(await woke()).toBe(g);
+    expect(await inBox(h.box, (b) => b.bad)).toBe(before);
+    // keys that worked here pass at once
+    await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    await ok(send(h, a, blob(1)), 201);
+  });
+
+  it("an owner's key this isolate hasn't seen yet waits seconds, not a day", async () => {
+    const h = await newBox();
+    for (let i = 0; i <= LIMITS.strangersPerDay; i++) await call("GET", `/v1/box/${h.box}/in`, { key: hex(32) });
+    (await import("../src/index")).forgetRefusals();
+    // a fresh isolate learns the allowance is spent from one more stranger; the next one uses
+    // the 10-second slot
+    expect((await code(call("GET", `/v1/box/${h.box}/in`, { key: hex(32) })))[0]).toBe(429);
+    expect((await code(call("GET", `/v1/box/${h.box}/in`, { key: hex(32) })))[0]).toBe(429);
+    const res = await call("GET", `/v1/box/${h.box}/in`, { key: h.R });
+    expect(res.status).toBe(429);
+    const wait = Number(res.headers.get("retry-after"));
+    expect(wait).toBeGreaterThan(0);
+    expect(wait).toBeLessThanOrEqual(10);
+  });
+
   it("covers what every call really costs, even in a full box", async () => {
     const h = await newBox();
     await age(h.box, 8 * DAY);

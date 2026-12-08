@@ -114,6 +114,43 @@ function remember(k: string, r: Refusal): void {
 /** For tests: forget everything remembered. */
 export function forgetRefusals(): void {
   refused.clear();
+  worked.clear();
+  strangerPass.clear();
+}
+
+// ---- a box whose strangers' allowance is spent ----
+//
+// The box refuses wrong keys itself once its daily allowance for them is used up, but each
+// refusal still wakes it, and each key is remembered on its own, so made-up keys would keep
+// costing the relay's budget. Once a box has said so (`s:` below), a key this isolate hasn't seen
+// work on that box gets through at most once per STRANGER_EVERY_MS; one that has worked passes
+// at once. The owner is never locked out: at worst its first call here waits a few seconds.
+
+/** keys that got a box's answer (box:who), so they skip the wait */
+const worked = new Map<string, true>();
+/** when a key not known to work last got through to each box whose strangers are spent */
+const strangerPass = new Map<string, number>();
+const STRANGER_EVERY_MS = 10_000;
+
+function keep<V>(m: Map<string, V>, k: string, v: V): void {
+  m.delete(k);
+  if (m.size >= REFUSED_MAX) for (const key of m.keys()) {
+    m.delete(key);
+    if (m.size < REFUSED_MAX) break;
+  }
+  m.set(k, v);
+}
+
+/** A 429 for a key not known to work on a box whose strangers are spent, if it must wait. */
+function strangerWait(box: string, who: string): Response | null {
+  if (worked.has(`${box}:${who}`)) return null;
+  const spent = refused.get(`s:${box}`);
+  if (!spent || spent.until <= Date.now()) return null;
+  const now = Date.now();
+  const last = strangerPass.get(box) ?? 0;
+  if (now - last < STRANGER_EVERY_MS) return err(429, undefined, last + STRANGER_EVERY_MS);
+  keep(strangerPass, box, now);
+  return null;
 }
 
 export default {
@@ -156,6 +193,9 @@ async function route(req: Request, env: Env): Promise<Response> {
     /** Answers a box's result, remembering refusals that last. `who` names the key used. */
     const answer = (o: Out, who: string): Response => {
       note(o, { box: `b:${box}`, key: `k:${box}:${who}`, gone: `x:${box}` });
+      if (o.s < 400) keep(worked, `${box}:${who}`, true);
+      // a wrong key past the box's allowance for strangers: the allowance is spent for every key
+      else if (o.s === 429 && o.scope === "key" && o.until !== undefined) remember(`s:${box}`, { until: o.until, status: 429 });
       return respond(o);
     };
 
@@ -168,7 +208,7 @@ async function route(req: Request, env: Env): Promise<Response> {
       const key = bearer(req);
       if (!key) return err(401);
       const rh = await sha256hex(key);
-      const mine = recall(`k:${box}:${rh}`);
+      const mine = recall(`k:${box}:${rh}`) ?? strangerWait(box, rh);
       if (mine) return mine;
       switch (`${m} ${rest}`) {
         case "DELETE ":
@@ -186,7 +226,10 @@ async function route(req: Request, env: Env): Promise<Response> {
           headers.set("x-read-hash", rh);
           headers.delete("authorization");
           const res = await stub().fetch(new Request(req.url, { method: "GET", headers }));
-          if (res.status === 101) return res;
+          if (res.status === 101) {
+            keep(worked, `${box}:${rh}`, true);
+            return res;
+          }
           const o: Out = { s: res.status, scope: (res.headers.get("x-scope") as Scope | null) ?? undefined };
           try {
             const b = (await res.json()) as { error?: string; until?: number };
@@ -225,7 +268,7 @@ async function route(req: Request, env: Env): Promise<Response> {
       if (!isMachine(machine)) return err(400);
       const sh = await sha256hex(key);
       const who = `${machine}:${sh}`;
-      const mine = recall(`k:${box}:${who}`);
+      const mine = recall(`k:${box}:${who}`) ?? strangerWait(box, who);
       if (mine) return mine;
       if (sendCall === "GET receipts") return answer(await stub().receipts(machine, sh), who);
       if (sendCall === "POST receipts/ack") {
@@ -362,7 +405,7 @@ async function enroll(req: Request, p: string[], stub: () => DurableObjectStub<B
   const key = bearer(req);
   if (!key) return err(401);
   const h = await sha256hex(key);
-  const mine = recall(`k:${p[2]}:${h}`);
+  const mine = recall(`k:${p[2]}:${h}`) ?? strangerWait(p[2], h);
   if (mine) return mine;
   // the hub's calls
   if (p[3] === "enrollments") return m === "GET" ? answer(await stub().enrollments(h), h) : err(404);
