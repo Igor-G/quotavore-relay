@@ -50,8 +50,8 @@ export const LIMITS = {
    * wrong key don't count here: they have their own allowance (`strangersPerDay`), so a stranger
    * who knows a box ID can't use up its owner's.
    */
-  quotaYoung: { req: 600, rw: 400, rr: 40_000 } as Cost,
-  quotaOld: { req: 2_000, rw: 1_200, rr: 150_000 } as Cost,
+  quotaYoung: { req: 600, rw: 1_200, rr: 40_000 } as Cost,
+  quotaOld: { req: 2_000, rw: 3_600, rr: 150_000 } as Cost,
   youngMs: 7 * DAY,
   strangersPerDay: 100,
   /** nameplates a box may create per UTC day, and the rows each is charged for */
@@ -75,7 +75,7 @@ export const LIMITS = {
    */
   budget: { req: 80_000, rw: 80_000, rr: 4_000_000 } as Cost,
   /** shares of the budget: boxes younger than youngMs together, and nameplates */
-  poolNew: { req: 0.2, rw: 0.2, rr: 0.2 } as Cost,
+  poolNew: { req: 0.2, rw: 0.3, rr: 0.2 } as Cost,
   poolPlates: { req: 0.15, rw: 0.05, rr: 0.05 } as Cost,
 
   nameplateMs: 10 * MINUTE,

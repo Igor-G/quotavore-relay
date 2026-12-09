@@ -359,15 +359,15 @@ describe("websocket", () => {
     const ws = res.webSocket!;
     ws.accept();
     const m = messages(ws);
-    expect(JSON.parse(await m.next())).toEqual({ n: 1, e: 0 });
+    expect(JSON.parse(await m.next())).toEqual({ n: 1, e: 0, u: expect.any(Number) });
 
     await ok(send(h, a, blob(1)), 201);
-    expect(JSON.parse(await m.next())).toEqual({ n: 2, e: 0 });
+    expect(JSON.parse(await m.next())).toEqual({ n: 2, e: 0, u: expect.any(Number) });
 
     const E = hex(32);
     await ok(call("PUT", `/v1/box/${h.box}/enroll`, { key: h.R, body: { enroll_hash: await hash(E) } }), 204);
     await ok(call("POST", `/v1/box/${h.box}/enroll`, { key: E, body: { id: hex(16), data: blob(8) } }), 201);
-    expect(JSON.parse(await m.next())).toEqual({ n: 2, e: 1 });
+    expect(JSON.parse(await m.next())).toEqual({ n: 2, e: 1, u: expect.any(Number) });
 
     ws.send("ping");
     expect(await m.next()).toBe("pong");

@@ -6,9 +6,10 @@ type Receipt = { seq: number; data: string };
 type Item = { seq: number; machine: string; data: string };
 type Enroll = { id: string; data: string; reply: string | null; ts: number };
 type Who = "hub" | "machine" | "invite" | null;
-/** The day's counters, stored in meta under "q" (only when the box draws from the budget, when it
- * makes a nameplate, and when strangers reach their allowance). */
-type Day = { d: number; req: number; rw: number; rr: number; bad: number; np: number };
+/** The day's counters, stored in meta under "q" after every call the box takes: what it used, and
+ * what's left of its grant (`g`, from pool `p`), so a box Cloudflare unloads between calls (every
+ * few seconds while its hub's WebSocket hibernates) picks up exactly where it was. */
+type Day = { d: number; req: number; rw: number; rr: number; bad: number; np: number; g?: Cost; p?: Pool | null };
 
 /** Thrown inside a transaction to undo it when the box is full. */
 class Full extends Error {}
@@ -29,6 +30,8 @@ const SCHEMA = [
 ];
 
 const REQ: Cost = { req: 1, rw: 0, rr: 0 };
+/** the row that stores the day's counters, written after every call the box takes */
+const COUNTERS: Cost = { req: 0, rw: 1, rr: 0 };
 
 /**
  * One hub's mailbox. Machines post sealed batches into it; the hub reads them, then deletes what it
@@ -133,7 +136,6 @@ export class Box extends DurableObject<Cloudflare.Env> {
         this.plates++;
         // the rows the Nameplates object writes for it
         this.extra = add(this.extra, LIMITS.nameplateCost);
-        this.saveDay();
         return { s: 204 };
       },
     );
@@ -282,7 +284,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
         const [client, server] = Object.values(new WebSocketPair());
         this.ctx.acceptWebSocket(server);
         server.serializeAttachment({ k: open.length ? order(open[open.length - 1]) + 1 : 1 });
-        server.send(JSON.stringify({ n: this.waiting(), e: this.enrollWaiting() }));
+        server.send(JSON.stringify({ n: this.waiting(), e: this.enrollWaiting(), u: this.usedPct() }));
         return { s: 101, b: client };
       },
     );
@@ -545,11 +547,19 @@ export class Box extends DurableObject<Cloudflare.Env> {
     return m;
   }
 
-  /** Charges the call: always against the grant, and the owner's calls against the quota too. */
-  private settle(owner: boolean, request: boolean): Cost {
-    const m = add(this.take(), request ? REQ : ZERO);
+  /**
+   * Charges the call: always against the grant, and the owner's calls against the quota too. With
+   * `save`, then stores the counters, their row charged to this call.
+   */
+  private settle(owner: boolean, request: boolean, save = false): Cost {
+    const m = add(add(this.take(), request ? REQ : ZERO), save ? COUNTERS : ZERO);
     this.meter.spend(m);
     if (owner) this.used = add(this.used, m);
+    if (save) {
+      this.saveDay();
+      // already charged above
+      this.cursors = [];
+    }
     return m;
   }
 
@@ -564,20 +574,23 @@ export class Box extends DurableObject<Cloudflare.Env> {
       return { s: 404, scope: "gone" };
     }
     let owner = false;
+    let admitted = false;
     let worst: Cost | null = null;
     try {
       this.roll();
       const w = who();
       if (w === null) return this.stranger();
       owner = true;
-      // the call's own worst case, plus the row that stores the counters if it has to draw
-      worst = add(need(), { req: 0, rw: 1, rr: 0 });
+      // the call's own worst case, plus the row that stores the counters
+      worst = add(need(), COUNTERS);
       const no = await this.admit(worst);
       if (no) return no;
+      admitted = true;
       if (w === "hub") this.hubSeen();
       return await body();
     } finally {
-      const m = this.settle(owner, true);
+      // (nothing to store in a box the call deleted)
+      const m = this.settle(owner, true, admitted && this.live === true);
       if (worst) this.over = most(this.over, sub(m, worst));
     }
   }
@@ -597,10 +610,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
     if (!fits(add(this.used, need), quota)) return { s: 429, e: "quota", until: nextDay(), scope: "box" };
     const r = await this.meter.ensure(this.pool(), need, sub(quota, this.used));
     if (!r.ok) return { s: 429, e: "busy", until: r.until, scope: "box" };
-    if (r.drew) {
-      this.used = add(this.used, LIMITS.drawCost);
-      this.saveDay();
-    }
+    // (stored with the counters at the end of the call)
+    if (r.drew) this.used = add(this.used, LIMITS.drawCost);
     return null;
   }
 
@@ -615,18 +626,17 @@ export class Box extends DurableObject<Cloudflare.Env> {
     this.plates = 0;
   }
 
-  /** Stores the day's counters in one meta row, counting what's left of the grant as used. */
+  /** Stores the day's counters, and what's left of the grant, in one meta row. */
   private saveDay(): void {
-    const g = this.meter.grant;
-    const q: Day = {
-      d: this.day,
-      req: this.used.req + Math.max(0, g.req),
-      rw: this.used.rw + Math.max(0, g.rw) + 1,
-      rr: this.used.rr + Math.max(0, g.rr),
-      bad: this.bad,
-      np: this.plates,
-    };
+    const q: Day = { d: this.day, ...this.used, bad: this.bad, np: this.plates, ...this.meter.held() };
     this.setMeta("q", JSON.stringify(q));
+  }
+
+  /** How much of today's quota the box has used, in percent (its most used part). */
+  private usedPct(): number {
+    const quota = this.young() ? LIMITS.quotaYoung : LIMITS.quotaOld;
+    const f = Math.max(this.used.req / quota.req, this.used.rw / quota.rw, this.used.rr / quota.rr);
+    return Math.min(100, Math.ceil(f * 100));
   }
 
   private young(): boolean {
@@ -657,6 +667,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
         this.used = { req: q.req, rw: q.rw, rr: q.rr };
         this.bad = q.bad;
         this.plates = q.np;
+        // stored before grants were (they counted it as used): no grant then
+        if (q.g) this.meter.restore(this.day, q.g, q.p ?? null);
       }
     } catch {
       // unreadable: start the day from nothing
@@ -778,7 +790,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
   private notify(n?: number): void {
     const sockets = this.ctx.getWebSockets();
     if (sockets.length === 0) return;
-    const msg = JSON.stringify({ n: n ?? this.waiting(), e: this.enrollWaiting() });
+    const msg = JSON.stringify({ n: n ?? this.waiting(), e: this.enrollWaiting(), u: this.usedPct() });
     for (const ws of sockets) {
       try {
         ws.send(msg);

@@ -48,7 +48,7 @@ It runs as a Cloudflare Worker with Durable Objects. The official relay is at
 | One sealed batch | 1 MiB |
 | Queued per machine | 1 MiB or 100 batches, then `507 full`: the machine keeps its data and tries later |
 | Per box | 32 machines; 200 waiting batches; 2 MiB for waiting batches, receipts and invite requests together; a 3 MiB database |
-| Per box, per UTC day | a box younger than 7 days: 600 calls, 400 rows written, 40,000 rows read; older: 2,000, 1,200 and 150,000. Then `429 quota` until midnight UTC |
+| Per box, per UTC day | a box younger than 7 days: 600 calls, 1,200 rows written, 40,000 rows read; older: 2,000, 3,600 and 150,000. Then `429 quota` until midnight UTC |
 | Wrong keys | 100 calls a day per box, then `429` until midnight UTC; they don't count against the box's own quota. After that, the Worker lets a key it hasn't seen work on the box reach it at most once every 10 seconds (keys that have worked pass at once), so made-up keys don't keep waking it |
 | Receipts | 16 KiB each, one per machine (each replaces the last) |
 | One collection page | 1 MiB or 100 batches (always at least one batch) |
@@ -121,12 +121,14 @@ So that no one can use the allowance up for everyone:
 
 - **Quotas per box.** Every call is counted against its box: one request, plus the rows SQLite
   reports it read and wrote. Before it runs, a call's worst case must fit the box's quota for the UTC
-  day (table above); refused calls count too. The counters are kept in one row of the box, written
-  only when the box draws from the budget, so restarting the box doesn't reset them.
+  day (table above); refused calls count too. The counters, and what's left of the box's grant, are
+  kept in one row of the box, written after every call it takes (that row counts too). Cloudflare
+  unloads a box seconds after each call while its hub's WebSocket hibernates, so the box picks up
+  exactly where it was: nothing is reset, and nothing is counted twice.
 - **One budget for all.** Boxes draw their allowance from a single budget in small grants (30
   requests, 20 rows written, 2,000 read), good for one UTC day; a box gives back what it didn't use
   at its next draw. The budget stops at `BUDGET_*` (80% of the free plan). Boxes younger than 7
-  days share at most 20% of it, and nameplates their own small share, so a crowd of new boxes can't
+  days share at most 20% of it (30% of the rows written), and nameplates their own small share, so a crowd of new boxes can't
   starve the boxes people have used for weeks. When the budget is spent, calls get
   `429 {"error": "busy", "until": <next midnight UTC>}`: machines keep their data, hubs try again
   the next day.
@@ -143,9 +145,9 @@ So that no one can use the allowance up for everyone:
 - **Remembered refusals.** A `429` with a time to come back is remembered by the Worker, which
   answers the same caller itself until then, without waking the Durable Object.
 
-The worst one address can do in a day is make 3 boxes and use their quotas (1,800 requests, 1,200
-rows written, 120,000 rows read), plus 600 nameplate calls. Using up the 20% for new boxes takes
-about 40 boxes, so 14 addresses, and using up the nameplates' share takes 20; the rest of the
+The worst one address can do in a day is make 3 boxes and use their quotas (1,800 requests, 3,600
+rows written, 120,000 rows read), plus 600 nameplate calls. Using up the share for new boxes takes
+about 20 boxes, so 7 addresses, and using up the nameplates' share takes 20; the rest of the
 budget is still there for older boxes.
 
 What code can't protect is the **Worker requests** themselves: Cloudflare counts each one before

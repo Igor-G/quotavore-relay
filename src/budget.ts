@@ -94,6 +94,18 @@ export class Meter {
     this.busyUntil = 0;
   }
 
+  /** What's left of today's grant and its pool, to store with the box's counters. */
+  held(): { g: Cost; p: Pool | null } {
+    return { g: { ...this.grant }, p: this.pool };
+  }
+
+  /** The grant stored with the counters, after the box was unloaded: still good today. */
+  restore(day: number, grant: Cost, pool: Pool | null): void {
+    this.day = day;
+    this.grant = { ...grant };
+    this.pool = pool;
+  }
+
   spend(c: Cost): void {
     this.grant = sub(this.grant, c);
   }

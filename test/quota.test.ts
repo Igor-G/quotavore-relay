@@ -42,10 +42,10 @@ describe("per-box quota", () => {
     await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
   });
 
-  it("keeps its counters across a restart, counting the unspent grant as spent", async () => {
+  it("keeps its exact counters, and its grant, across a restart", async () => {
     const h = await newBox();
     const a = await addMachine(h);
-    // no grant left: the next call draws and stores the counters
+    // no grant left: the next call draws
     await inBox(h.box, (b) => {
       b.used = { req: 100, rw: 10, rr: 100 };
       b.meter.grant = { ...ZERO };
@@ -53,25 +53,84 @@ describe("per-box quota", () => {
     await ok(send(h, a, blob(1)), 201);
     const before = await inBox(h.box, (b) => ({ used: b.used, grant: b.meter.grant }));
     expect(before.grant.req).toBeGreaterThan(0);
+    const drawn = (await inBudget((b) => b.totals())).all.req;
     await evictDurableObject(boxStub(h.box));
-    // a fresh instance: what was used, plus what was left of the grant
+    // a fresh instance: exactly what was used, plus this call; the rest of the grant still there
     await ok(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
-    const after = await inBox(h.box, (b) => b.used);
-    expect(after.req).toBeGreaterThanOrEqual(before.used.req + before.grant.req);
-    expect(after.rw).toBeGreaterThanOrEqual(before.used.rw);
-    // so evicting the box between calls doesn't reset its quota: it runs out sooner, not later
+    const after = await inBox(h.box, (b) => ({ used: b.used, grant: b.meter.grant }));
+    expect(after.used.req).toBe(before.used.req + 1);
+    expect(after.grant.req).toBe(before.grant.req - 1);
+    // so it didn't draw again
+    expect((await inBudget((b) => b.totals())).all.req).toBe(drawn);
+  });
+
+  it("gives a box unloaded before every call its whole quota, no less and no more", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    const start = await inBox(h.box, (b) => b.used.req);
     let served = 0;
     for (;;) {
+      // what Cloudflare does a few seconds after each call while the hub's WebSocket hibernates
       await evictDurableObject(boxStub(h.box));
       const [s] = await code(call("GET", `/v1/box/${h.box}/receipts`, { key: a.S, machine: a.mid }));
       if (s === 429) break;
       expect(s).toBe(200);
       served++;
-      expect(served).toBeLessThan((LIMITS.quotaYoung.req - 100) / LIMITS.grant.req + 1);
+      expect(served).toBeLessThanOrEqual(LIMITS.quotaYoung.req);
     }
-    // nothing is stored per call: only when the box draws from the budget
+    expect(served).toBeLessThanOrEqual(LIMITS.quotaYoung.req - start);
+    // each call counts one request; the draws now and then a few more
+    expect(served).toBeGreaterThan((LIMITS.quotaYoung.req - start) * 0.9);
     const stored = await inBox(h.box, (_, state) => JSON.parse(String(state.storage.sql.exec("SELECT v FROM meta WHERE k = 'q'").one().v)));
-    expect(stored.req).toBeGreaterThan(LIMITS.quotaYoung.req - LIMITS.grant.req - 2);
+    // (a draw's own request isn't in the worst case a call is admitted for)
+    expect(stored.req).toBeLessThanOrEqual(LIMITS.quotaYoung.req + LIMITS.drawCost.req);
+    expect(stored.req).toBeGreaterThan(LIMITS.quotaYoung.req - 5);
+  });
+
+  it("lasts a new box's busiest ordinary day with room to spare, unloaded between every call", async () => {
+    // a main machine on a flaky connection, two machines sending every half hour, and one machine
+    // joining with the invite while the main machine is away
+    const h = await newBox();
+    const a = await addMachine(h);
+    const b = await addMachine(h);
+    const E = hex(32);
+    const evict = () => evictDurableObject(boxStub(h.box));
+    const must = async (r: Promise<Response>, ...want: number[]) => {
+      await evict();
+      const res = await r;
+      expect(want, `${res.status}: ${res.webSocket ? "" : await res.clone().text()}`).toContain(res.status);
+      if (res.webSocket) {
+        res.webSocket.accept();
+        res.webSocket.close(1000, "dropped");
+      }
+      return res;
+    };
+    await must(call("PUT", `/v1/box/${h.box}/enroll`, { key: h.R, body: { enroll_hash: await hash(E) } }), 204);
+    // the WebSocket dropping and coming back 100 times
+    for (let i = 0; i < 100; i++) await must(call("GET", `/v1/box/${h.box}/ws`, { key: h.R, headers: { upgrade: "websocket" } }), 101);
+    // 48 batches from each machine, collected every half hour
+    for (let i = 0; i < 48; i++) {
+      await must(send(h, a, blob(2000)), 201);
+      await must(send(h, b, blob(2000)), 201);
+      const page = await (await must(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200)).json<Items>();
+      const upto = page.items[page.items.length - 1].seq;
+      await must(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto, receipts: { [a.mid]: "cmVjZWlwdA==" } } }), 204);
+      await must(call("GET", `/v1/box/${h.box}/receipts`, { key: a.S, machine: a.mid }), 200);
+      await must(call("GET", `/v1/box/${h.box}/receipts`, { key: b.S, machine: b.mid }), 200);
+    }
+    // the joining machine asks, then looks for the answer 30 times before the main machine answers
+    const id = hex(16);
+    await must(call("POST", `/v1/box/${h.box}/enroll`, { key: E, body: { id, data: blob(100) } }), 201);
+    for (let i = 0; i < 30; i++) await must(call("GET", `/v1/box/${h.box}/enroll/${id}`, { key: E }), 200);
+    await must(call("GET", `/v1/box/${h.box}/enrollments`, { key: h.R }), 200);
+    await must(call("POST", `/v1/box/${h.box}/enroll/${id}/reply`, { key: h.R, body: { data: blob(32) } }), 204);
+    await must(call("GET", `/v1/box/${h.box}/enroll/${id}`, { key: E }), 200);
+
+    const used = await inBox(h.box, (x) => x.used as Cost);
+    const q = LIMITS.quotaYoung;
+    const share = Math.max(used.req / q.req, used.rw / q.rw, used.rr / q.rr);
+    // about 450 calls: a busy day, and still under 80% of a new box's quota
+    expect(share, JSON.stringify(used)).toBeLessThan(0.8);
   });
 
   it("gives strangers (wrong keys) their own small allowance, stored, without touching the owner's", async () => {
@@ -199,10 +258,10 @@ describe("budget", () => {
       fromNew = { req: fromNew.req + r.grant.req, rw: fromNew.rw + r.grant.rw, rr: fromNew.rr + r.grant.rr };
     }
     let t = await b.totals();
-    // 20% of the default ceilings, draws' own costs included
-    expect(t.pools.new.req).toBeLessThanOrEqual(LIMITS.budget.req * 0.2);
-    expect(t.pools.new.rw).toBeLessThanOrEqual(LIMITS.budget.rw * 0.2);
-    expect(t.pools.new.rw).toBeGreaterThan(LIMITS.budget.rw * 0.2 - 1000);
+    // their share of the default ceilings (here requests run out first), draws' own costs included
+    expect(t.pools.new.req).toBeLessThanOrEqual(LIMITS.budget.req * LIMITS.poolNew.req);
+    expect(t.pools.new.rw).toBeLessThanOrEqual(LIMITS.budget.rw * LIMITS.poolNew.rw);
+    expect(t.pools.new.req).toBeGreaterThan(LIMITS.budget.req * LIMITS.poolNew.req - 1000);
     // older boxes still get theirs
     const old = await b.draw("old", day, null, null, want, one);
     expect(old.ok).toBe(true);

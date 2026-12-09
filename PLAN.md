@@ -154,9 +154,13 @@ least `bits` zero bits. It's checked before any counter is touched. The box ID f
   receipts don't fit is refused whole: nothing is deleted.
 - **Quota per box and UTC day.** Every call counts 1 request plus the rows SQLite reports it read
   and wrote (and 1 row written for each alarm it sets). A box younger than 7 days has 600 requests,
-  400 rows written and 40,000 rows read; an older one 2,000, 1,200 and 150,000. A call must fit with
+  1,200 rows written and 40,000 rows read; an older one 2,000, 3,600 and 150,000. A call must fit with
   its worst case before it runs; refused calls count too. Over that, `429 quota` until midnight
-  UTC. The counters are stored in one row, written when the box draws from the budget.
+  UTC. The counters are stored in one row with what's left of the grant, written after every
+  call the box takes (1 row written, counted), so a box Cloudflare unloads between calls, as it
+  does every few seconds while the hub's WebSocket hibernates, resumes exactly where it was.
+  (Counting the unspent grant as used instead, to save that row, cost a box a whole grant per
+  reload: a new box was out after about 17 calls.)
 - **Wrong keys** count separately: 100 a day per box (`401`), then `429 rate_limited` until
   midnight UTC. They don't use the box's quota, so a stranger can't lock its owner out. Each
   refusal would still wake the box, and each key is remembered on its own, so once the box says
@@ -165,7 +169,7 @@ least `bits` zero bits. It's checked before any counter is touched. The box ID f
   once. The owner is never shut out for the day, at worst made to wait a few seconds.
 - **The budget.** Boxes draw what they use from one daily budget for the relay, in grants of 30
   requests, 20 rows written and 2,000 read. When it's spent, `429 busy` until midnight UTC. Boxes
-  younger than 7 days share at most 20% of it.
+  younger than 7 days share at most 20% of it (30% of the rows written).
 - Receipts: at most 16 KiB each, one per machine: a new one replaces the last in place (one row
   written). A receipt says everything the hub has from the machine, so only the newest matters. A
   receipt for a machine that isn't registered is dropped.
