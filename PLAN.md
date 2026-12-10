@@ -284,7 +284,10 @@ connection isn't announced again; one that notices it slept reconnects), and aft
 store one batch at most every 3 hours, so their data still arrives if the two machines are never on
 together. A hub or machine from before 0.10.15, or one that can't open its socket, works as before.
 The box's counters travel in the sockets' attachments between messages (no row written), and are
-stored every 200 messages and when a socket closes.
+stored every 200 messages and when a socket closes. With them goes the box's age, so a message the
+box wakes for reads no rows either: a socket open means the box exists (deleting it closes them
+all), and a machine's socket is marked when a receipt is stored for it, so passing one on only
+deletes a stored one when there is one.
 
 **First sync over the relay:** a new machine sends only rows from its last 3 days, in batches of at
 most 1 MiB, one batch waiting at a time while the relay is full. Older history stays on that

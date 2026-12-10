@@ -130,9 +130,16 @@ hub, and the receipt straight back, storing neither: a round costs two WebSocket
 a call, and no rows, so machines send every 2 minutes (a new session within 15 seconds). While the hub
 is away (asleep or offline), machines keep their batches instead of storing them, and send them when
 it's back; after 3 hours away they store one at most every 3 hours, in case the two are never on at
-the same time. The box's day counters ride in the sockets' attachments between messages instead of
-being written after each one. Older apps, and anything that can't open a socket, use the stored way
-above.
+the same time. The box's day counters, and its age, ride in the sockets' attachments, so a message
+neither writes the counters row nor, when the box wakes from hibernation for it, reads its meta and
+machines (about 20 rows a round otherwise). Older apps, and anything that can't open a socket, use
+the stored way above.
+
+Measured against the relay's code, a machine in use 8 hours a day then costs about 34 calls (240
+rounds and its reconnects) and 22 rows written (its reconnects and counter saves), and next to no
+rows read, against about 175 calls and 410 rows written stored: the budget's requests cover about
+2,300 such machines, or some 1,700 users, where rows written stopped the stored way at about 200
+users. While a main machine is off, its other machines cost nothing.
 
 **Sharing it as it fills.** The budget (below) tells each box, with every grant, how hard the day is
 being spent: the share of the ceiling used against the share of the day gone. A box answers `u` as

@@ -13,9 +13,11 @@ type Day = { d: number; req: number; rw: number; rr: number; bad: number; np: nu
 
 /** What a WebSocket carries through hibernation: the order the hub's were accepted in (`k`), whose
  * it is (a machine's, `m`; else the hub's, which takes batches over it with `live`), when it
- * opened (`at`), and the day's counters after the last message (`q`, see `message`). Up to 16 KiB;
- * gone with the socket. */
-type Att = { k: number; m?: string; live?: 1; at?: number; q?: Day };
+ * opened (`at`), the day's counters as last stored or after the last message (`q`), when the box
+ * was made (`c`), and on a machine's, that a receipt may be stored for it (`r`). With these a
+ * message needs no row read when the box wakes for it (`fromSockets`). Up to 16 KiB; gone with
+ * the socket. */
+type Att = { k: number; m?: string; live?: 1; at?: number; q?: Day; c?: number; r?: 1 };
 
 const att = (ws: WebSocket): Att => (ws.deserializeAttachment() as Att | null) ?? { k: 0 };
 
@@ -100,6 +102,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
   private over: Cost = { req: -Infinity, rw: -Infinity, rr: -Infinity };
   /** messages since the counters were last stored */
   private unsaved = 0;
+  /** the UTC day the counters were taken from the sockets for, after a wake (`fromSockets`) */
+  private socketsDay = -1;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -309,6 +313,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
             if (seqs.length > 1) this.x("DELETE FROM receipts WHERE machine = ?", machine);
             this.x("INSERT INTO receipts (seq, machine, data, ts) VALUES (?, ?, ?, ?)", this.next(), machine, data, now);
           }
+          // its socket, if it has one open, deletes it when a newer one goes over it
+          for (const ws of this.ctx.getWebSockets(`m:${machine}`)) ws.serializeAttachment({ ...att(ws), r: 1 });
         }
       });
     } catch (e) {
@@ -354,7 +360,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
         for (const old of open.slice(0, Math.max(0, open.length - (LIMITS.sockets - 1)))) shut(old, 1000, "replaced");
         const [client, server] = Object.values(new WebSocketPair());
         this.ctx.acceptWebSocket(server, ["hub"]);
-        const a: Att = { k: open.length ? att(open[open.length - 1]).k + 1 : 1, at: Date.now() };
+        const a: Att = { k: open.length ? att(open[open.length - 1]).k + 1 : 1, at: Date.now(), c: this.created() };
         if (live) a.live = 1;
         server.serializeAttachment(a);
         const hello: Record<string, unknown> = { n: this.waiting(), e: this.enrollWaiting(), u: this.usedPct(), o: this.ownPct() };
@@ -376,10 +382,10 @@ export class Box extends DurableObject<Cloudflare.Env> {
         for (const old of this.ctx.getWebSockets(`m:${id}`)) shut(old, 1000, "replaced");
         const [client, server] = Object.values(new WebSocketPair());
         this.ctx.acceptWebSocket(server, ["m", `m:${id}`]);
-        server.serializeAttachment({ k: 0, m: id, at: Date.now() } satisfies Att);
-        server.send(this.hubNote());
         // a receipt stored while it was away
         const r = this.receiptsOf(id).pop();
+        server.serializeAttachment({ k: 0, m: id, at: Date.now(), c: this.created(), ...(r ? { r: 1 as const } : {}) } satisfies Att);
+        server.send(this.hubNote());
         if (r) server.send(JSON.stringify({ t: "receipt", data: r.data }));
         this.toHubs({ t: "on", m: id });
         return { s: 101, b: client };
@@ -412,7 +418,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
   private batch(ws: WebSocket, id: string, data: string): Promise<void> {
     return this.message(ws, ZERO, () => {
       const hub = this.liveHub();
-      if (hub && this.machineMap().has(id)) hub.send(JSON.stringify({ t: "batch", m: id, data }));
+      // (a revoked machine's socket is closed with it)
+      if (hub) hub.send(JSON.stringify({ t: "batch", m: id, data }));
       else ws.send(this.hubNote());
     });
   }
@@ -421,14 +428,18 @@ export class Box extends DurableObject<Cloudflare.Env> {
   private receipt(ws: WebSocket, id: string, data: string): Promise<void> {
     const there = this.ctx.getWebSockets(`m:${id}`);
     if (there.length === 0) return this.message(ws, () => this.confirmCost(0, 1, LIMITS.opRowsRead), async () => void (await this.confirm(0, [[id, data]])));
+    const stored = there.some((s) => att(s).r);
     return this.message(
       ws,
-      () => ({ req: 0, rw: this.x<{ n: number }>("SELECT COUNT(*) AS n FROM receipts WHERE machine = ?", id).one().n, rr: LIMITS.opRowsRead }),
+      () => (stored ? { req: 0, rw: this.x<{ n: number }>("SELECT COUNT(*) AS n FROM receipts WHERE machine = ?", id).one().n, rr: LIMITS.opRowsRead } : ZERO),
       () => {
         const msg = JSON.stringify({ t: "receipt", data, u: this.usedPct(), o: this.ownPct() });
         for (const s of there) send(s, msg);
         // a stored one is older: it shouldn't come back when the machine reconnects
-        this.x("DELETE FROM receipts WHERE machine = ?", id);
+        if (stored) {
+          this.x("DELETE FROM receipts WHERE machine = ?", id);
+          for (const s of there) s.serializeAttachment({ ...att(s), r: undefined });
+        }
       },
     );
   }
@@ -439,7 +450,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
    * are stored every `msgSaveEvery` messages and when a socket closes.
    */
   private async message(ws: WebSocket, need: Cost | (() => Cost), body: () => void | Promise<void>): Promise<void> {
-    if (!this.has()) {
+    if (!this.fromSockets() && !this.has()) {
       this.take();
       shut(ws, 1000, "deleted");
       return;
@@ -461,8 +472,41 @@ export class Box extends DurableObject<Cloudflare.Env> {
       this.used = add(this.used, m);
       this.over = most(this.over, sub(m, worst));
       if (save) this.saveDay();
-      else this.stamp(ws);
+      else this.stamp();
     }
+  }
+
+  /**
+   * A message the box woke for: the day's counters and the box's age from the sockets'
+   * attachments, which every stored counters row and every message updates, so the message reads
+   * no rows (loading the box's meta and machines would read about 20 per message, and messages
+   * are the most frequent thing a box does). A socket open means the box exists: deleting it
+   * closes them all. False when the box is loaded already, or the attachments don't say (a new
+   * day): then it's loaded from storage as for a call.
+   */
+  private fromSockets(): boolean {
+    if (this.live !== undefined) return false;
+    const today = utcDay();
+    if (this.socketsDay === today) return true;
+    let q: Day | null = null;
+    let c: number | undefined;
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = att(ws);
+      c ??= a.c;
+      if (a.q?.d === today && a.q.req > (q?.req ?? -1)) q = a.q;
+    }
+    if (!q || c === undefined) return false;
+    this.roll();
+    this.used = { req: q.req, rw: q.rw, rr: q.rr };
+    this.bad = q.bad;
+    this.plates = q.np;
+    if (q.g) this.meter.restore(this.day, q.g, q.p ?? null, q.l ?? 0);
+    // (only what a message needs: a call loads the rest, and the counters again, from storage)
+    this.meta.set("created", c);
+    // they may be newer than the stored row
+    this.unsaved = Math.max(this.unsaved, 1);
+    this.socketsDay = today;
+    return true;
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
@@ -530,10 +574,10 @@ export class Box extends DurableObject<Cloudflare.Env> {
     return [...new Set(this.ctx.getWebSockets("m").map((ws) => att(ws).m!))];
   }
 
-  /** The day's counters into the attachments of this socket and the hub's (no rows written). */
-  private stamp(ws: WebSocket): void {
+  /** The day's counters into every socket's attachment (no rows written). */
+  private stamp(): void {
     const q = this.dayNow();
-    for (const s of new Set([ws, ...this.ctx.getWebSockets("hub")])) {
+    for (const s of this.ctx.getWebSockets()) {
       try {
         s.serializeAttachment({ ...att(s), q });
       } catch {
@@ -857,6 +901,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
   private saveDay(): void {
     this.setMeta("q", JSON.stringify(this.dayNow()));
     this.unsaved = 0;
+    this.stamp();
   }
 
   private dayNow(): Day {

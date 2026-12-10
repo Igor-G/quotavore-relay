@@ -185,6 +185,42 @@ describe("live", () => {
     hws.close(1000, "bye");
   });
 
+  it("reads no rows for a round the box wakes for, and counts on from where it was", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    await addMachine(h);
+    const [hws, hub] = await hubSocket(h);
+    await hub.next();
+    const [mws, mach] = await machineSocket(h, a);
+    await mach.next();
+    await hub.next();
+    // as Cloudflare does when the box hibernates: everything in memory is gone
+    const wake = () =>
+      inBox(h.box, (b) => {
+        b.live = undefined;
+        b.meta = new Map();
+        b.machines = null;
+        b.socketsDay = -1;
+        b.used = { req: 0, rw: 0, rr: 0 };
+      });
+    const before = await used(h.box);
+    await wake();
+    mws.send(JSON.stringify({ t: "batch", data: blob(100) }));
+    await hub.next();
+    await wake();
+    hws.send(JSON.stringify({ t: "receipt", m: a.mid, data: blob(40) }));
+    await mach.next();
+    const after = await used(h.box);
+    expect(after.req - before.req).toBeCloseTo(2 * LIMITS.msgCost.req);
+    expect(after.rr - before.rr).toBe(0);
+    expect(after.rw - before.rw).toBe(0);
+    // a call after that loads the box as usual, counters included
+    await ok(call("PUT", `/v1/box/${h.box}/machines/${hex(8)}`, { key: h.R, body: { send_hash: hex(32) } }), 204);
+    expect((await used(h.box)).req).toBeGreaterThan(after.req + 0.99);
+    mws.close(1000, "bye");
+    hws.close(1000, "bye");
+  });
+
   it("needs the machine's send key, and closes on anything unexpected", async () => {
     const h = await newBox();
     const a = await addMachine(h);
