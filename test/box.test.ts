@@ -12,9 +12,11 @@ describe("mailbox", () => {
     const a = await addMachine(h);
     const b = await addMachine(h);
 
-    const s1 = await ok<{ seq: number; receipts: unknown[] }>(send(h, a, blob(10)), 201);
+    const s1 = await ok<{ seq: number; receipts: unknown[]; u: number }>(send(h, a, blob(10)), 201);
     const s2 = await ok<{ seq: number }>(send(h, b, blob(20)), 201);
     expect(s1.receipts).toEqual([]);
+    // how much of the box's day is used, for the machine to pace itself by
+    expect(s1.u).toEqual(expect.any(Number));
     expect(s2.seq).toBeGreaterThan(s1.seq);
 
     const page = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
@@ -34,8 +36,9 @@ describe("mailbox", () => {
     // a sees its receipt with its next send, or by asking; b sees nothing
     const s3 = await ok<{ seq: number; receipts: { seq: number; data: string }[] }>(send(h, a, blob(5)), 201);
     expect(s3.receipts.map((r) => r.data)).toEqual(["cmVjZWlwdA=="]);
-    const ra = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: a.S, machine: a.mid }), 200);
+    const ra = await ok<Receipts & { u: number }>(call("GET", `/v1/box/${h.box}/receipts`, { key: a.S, machine: a.mid }), 200);
     expect(ra.receipts).toEqual(s3.receipts);
+    expect(ra.u).toEqual(expect.any(Number));
     const rb = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: b.S, machine: b.mid }), 200);
     expect(rb.receipts).toEqual([]);
 

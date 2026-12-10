@@ -133,6 +133,62 @@ describe("per-box quota", () => {
     expect(share, JSON.stringify(used)).toBeLessThan(0.8);
   });
 
+  it("lasts a new box's worst day at the client's pace: three machines busy around the clock", async () => {
+    // Quotavore's own pacing (relay::pace in the client): after a session the main machine hasn't
+    // seen, and after anything else, minutes since the last send, by the `u` the relay last said;
+    // the main machine collects at most every first one
+    const pace = (u: number | undefined): [number, number] =>
+      u === undefined ? [2, 10] : u < 50 ? [1, 10] : u < 70 ? [5, 30] : u < 85 ? [30, 60] : [240, 240];
+    const h = await newBox();
+    const ms = [await addMachine(h), await addMachine(h), await addMachine(h)];
+    let u: number | undefined;
+    const read = async (r: Promise<Response>, want: number) => {
+      const res = await r;
+      expect(res.status, res.webSocket ? "" : await res.clone().text()).toBe(want);
+      if (res.webSocket) {
+        res.webSocket.accept();
+        res.webSocket.close(1000, "dropped");
+        return {};
+      }
+      const b = want === 204 ? {} : await res.json<{ u?: number }>();
+      if (typeof b.u === "number") u = b.u;
+      return b;
+    };
+    const last = ms.map(() => -Infinity);
+    const sent = ms.map(() => 0);
+    let lastCollect = -Infinity;
+    let waiting = 0;
+    for (let t = 0; t < 24 * 60; t++) {
+      // the WebSocket drops and comes back every quarter of an hour
+      if (t % 15 === 0) await read(call("GET", `/v1/box/${h.box}/ws`, { key: h.R, headers: { upgrade: "websocket" } }), 101);
+      for (const [i, m] of ms.entries()) {
+        // always something new; a new session on each machine every half hour, at different times
+        const fresh = (t + i * 10) % 30 === 0;
+        const [quick, steady] = pace(u);
+        if (t - last[i] >= steady || (fresh && t - last[i] >= quick)) {
+          await read(send(h, m, blob(2000)), 201);
+          last[i] = t;
+          sent[i]++;
+          waiting++;
+        }
+      }
+      if (waiting > 0 && t - lastCollect >= pace(u)[0]) {
+        const page = await read(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200) as Items;
+        const upto = page.items[page.items.length - 1].seq;
+        const receipts = Object.fromEntries(page.items.map((i) => [i.machine, "cmVjZWlwdA=="]));
+        await read(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto, receipts } }), 204);
+        lastCollect = t;
+        waiting = 0;
+      }
+    }
+    const used = await inBox(h.box, (x) => x.used as Cost);
+    const q = LIMITS.quotaYoung;
+    const share = Math.max(used.req / q.req, used.rw / q.rw, used.rr / q.rr);
+    // never refused, with room left at the end of the day (about 88%), each machine sending about 60 times
+    expect(share, JSON.stringify({ used, sent })).toBeLessThan(0.9);
+    for (const n of sent) expect(n, JSON.stringify(sent)).toBeGreaterThan(30);
+  });
+
   it("gives strangers (wrong keys) their own small allowance, stored, without touching the owner's", async () => {
     const h = await newBox();
     const a = await addMachine(h);

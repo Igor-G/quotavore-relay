@@ -135,8 +135,8 @@ This section is the contract between the relay and Quotavore.
 | `DELETE /v1/box/{box}` | R | → 204. Deletes everything |
 | `PUT /v1/box/{box}/machines/{machine_id}` | R | `{"send_hash"}` → 204. Registers a machine, or changes its key |
 | `DELETE /v1/box/{box}/machines/{machine_id}` | R | → 204. Revokes it and drops its queued items and receipts |
-| `POST /v1/box/{box}/in` | S | `{"data"}` (sealed batch, ≤ 1 MiB decoded) → 201 `{"seq", "receipts": [{"seq", "data"}]}`. `seq` is the box's own counter |
-| `GET /v1/box/{box}/receipts` | S | → 200 `{"receipts": [{"seq", "data"}]}`. For a machine with nothing to send |
+| `POST /v1/box/{box}/in` | S | `{"data"}` (sealed batch, ≤ 1 MiB decoded) → 201 `{"seq", "receipts": [{"seq", "data"}], "u"}`. `seq` is the box's own counter; `u`, the percent of the box's day used, paces the machine |
+| `GET /v1/box/{box}/receipts` | S | → 200 `{"receipts": [{"seq", "data"}], "u"}`. For a machine with nothing to send |
 | `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipt if its `seq ≤ upto`. Quotavore 0.6 doesn't call it: a receipt is replaced by the next |
 | `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 1 MiB and 100 items per response (always at least one item) |
 | `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and replaces each machine's receipt, in one transaction |
@@ -275,8 +275,12 @@ told to. If the socket can't stay open, it polls every 15 minutes.
 most 1 MiB, one batch waiting at a time while the relay is full. Older history stays on that
 machine.
 
-**How often machines send:** at most every 30 minutes while there's something new. The hub
-collects at most every 30 minutes, so batches that arrive meanwhile are collected together.
+**How often machines send:** by how much of the box's day is used (`u`, in the answers to a send,
+to reading receipts and in the WebSocket messages). Under 50%: a new Claude Code session within a
+minute of the last send, anything else every 10 minutes; from 50% 5 and 30 minutes; from 70% 30
+and 60; from 85% four hours. The hub collects at most as often as the first, so batches that
+arrive meanwhile are collected together. A new box's worst day (three machines busy around the
+clock) ends under 90% of its allowance.
 
 ## How Quotavore chooses where to send
 

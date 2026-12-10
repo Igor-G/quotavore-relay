@@ -318,7 +318,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
 
   // ---- machines (send key) ----
 
-  async send(id: string, sendHash: string, data: string, size: number): Promise<Out<{ seq: number; receipts: Receipt[] }>> {
+  async send(id: string, sendHash: string, data: string, size: number): Promise<Out<{ seq: number; receipts: Receipt[]; u: number }>> {
     return this.run(
       () => this.machineKey(id, sendHash),
       () => ({ req: 1, rw: 3, rr: LIMITS.opRowsRead }),
@@ -339,16 +339,17 @@ export class Box extends DurableObject<Cloudflare.Env> {
         if (!this.meta.has("fed")) this.setMeta("fed", 1);
         await this.alarmBy(now + LIMITS.expiryMs);
         this.notify(q.n + 1);
-        return { s: 201, b: { seq, receipts: this.receiptsOf(id) } };
+        // how much of the box's day is used: the machine sends less often as it fills
+        return { s: 201, b: { seq, receipts: this.receiptsOf(id), u: this.usedPct() } };
       },
     );
   }
 
-  async receipts(id: string, sendHash: string): Promise<Out<{ receipts: Receipt[] }>> {
+  async receipts(id: string, sendHash: string): Promise<Out<{ receipts: Receipt[]; u: number }>> {
     return this.run(
       () => this.machineKey(id, sendHash),
       () => ({ req: 1, rw: 0, rr: LIMITS.opRowsRead }),
-      () => ({ s: 200, b: { receipts: this.receiptsOf(id) } }),
+      () => ({ s: 200, b: { receipts: this.receiptsOf(id), u: this.usedPct() } }),
     );
   }
 

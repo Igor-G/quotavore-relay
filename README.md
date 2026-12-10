@@ -111,10 +111,11 @@ shows carries the relay's address, so other machines follow it.
 
 Cloudflare's free plan allows, each day, 100,000 Worker requests, 100,000 Durable Object requests
 (WebSocket messages count 1 for 20), 100,000 rows written and 5,000,000 rows read, and 5 GB of
-storage. Quotavore (0.6 and later) is built to fit a thousand users or more in that: machines send at
-most every 30 minutes while they're in use, the hub collects at most every 30 minutes and otherwise
-waits on a hibernating WebSocket, which costs nothing while idle. A user whose machines are busy 8
-hours a day makes about 55 calls, writes about 55 rows and reads about 1,500. If an allowance runs
+storage. Quotavore is built to fit several hundred users or more in that: machines send what's new
+within a minute or two while their box's day has room and less often as it fills (every answer to
+them says how much of the day is used, `u`), the hub collects as often at most and otherwise waits
+on a hibernating WebSocket, which costs nothing while idle. A user with one other machine busy 8
+hours a day makes about 150 calls, writes about 300 rows and reads about 5,000. If an allowance runs
 out, machines fall back to direct connections or keep their data until the next day.
 
 So that no one can use the allowance up for everyone:
