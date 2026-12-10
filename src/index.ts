@@ -203,7 +203,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (p[3] === "enroll" || (p[3] === "enrollments" && p.length === 4)) return enroll(req, p, stub, answer);
 
     // calls with the hub's read key
-    const hubCall: Record<string, true> = { "DELETE ": true, "GET in": true, "POST done": true, "GET ws": true, "POST nameplate": true };
+    const hubCall: Record<string, true> = { "DELETE ": true, "GET in": true, "POST collect": true, "POST done": true, "GET ws": true, "POST nameplate": true };
     if (hubCall[`${m} ${rest}`] || (p[3] === "machines" && p.length === 5 && (m === "PUT" || m === "DELETE"))) {
       const key = bearer(req);
       if (!key) return err(401);
@@ -220,6 +220,8 @@ async function route(req: Request, env: Env): Promise<Response> {
         }
         case "POST done":
           return done(req, rh, stub, answer);
+        case "POST collect":
+          return collect(req, rh, stub, answer);
         case "GET ws": {
           if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return err(400);
           const headers = new Headers(req.headers);
@@ -447,18 +449,36 @@ async function enroll(req: Request, p: string[], stub: () => DurableObjectStub<B
 async function done(req: Request, rh: string, stub: () => DurableObjectStub<Box>, answer: Answer): Promise<Response> {
   const body = await readJson(req, BODY.done);
   if ("s" in body) return err(body.s);
-  const upto = count(body.v.upto);
-  const r = body.v.receipts ?? {};
-  if (upto === null || typeof r !== "object" || r === null || Array.isArray(r)) return err(400);
+  const c = confirmation(body.v);
+  if (typeof c === "number") return err(c);
+  return answer(await stub().done(rh, c.upto, c.receipts), rh);
+}
+
+/** `POST /collect`: confirm the last collection (optional) and collect what waits after `after`. */
+async function collect(req: Request, rh: string, stub: () => DurableObjectStub<Box>, answer: Answer): Promise<Response> {
+  const body = await readJson(req, BODY.done);
+  if ("s" in body) return err(body.s);
+  const after = count(body.v.after ?? 0);
+  if (after === null) return err(400);
+  const c = confirmation({ upto: body.v.upto ?? 0, receipts: body.v.receipts });
+  if (typeof c === "number") return err(c);
+  return answer(await stub().collect(rh, after, c.upto, c.receipts), rh);
+}
+
+/** `upto` and the receipts by machine, checked; or the status to refuse them with. */
+function confirmation(v: Record<string, unknown>): { upto: number; receipts: Record<string, string> } | number {
+  const upto = count(v.upto);
+  const r = v.receipts ?? {};
+  if (upto === null || typeof r !== "object" || r === null || Array.isArray(r)) return 400;
   const receipts: Record<string, string> = {};
   const entries = Object.entries(r);
-  if (entries.length > LIMITS.boxMachines) return err(400);
+  if (entries.length > LIMITS.boxMachines) return 400;
   for (const [machine, data] of entries) {
-    if (!isMachine(machine)) return err(400);
+    if (!isMachine(machine)) return 400;
     const size = b64len(data);
-    if (size === null) return err(400);
-    if (size > LIMITS.receiptBytes) return err(413);
+    if (size === null) return 400;
+    if (size > LIMITS.receiptBytes) return 413;
     receipts[machine] = data as string;
   }
-  return answer(await stub().done(rh, upto, receipts), rh);
+  return { upto, receipts };
 }

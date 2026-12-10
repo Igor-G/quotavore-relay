@@ -47,6 +47,40 @@ describe("mailbox", () => {
     expect(gone.receipts).toEqual([]);
   });
 
+  it("confirms the last collection and collects the next in one call", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    const b = await addMachine(h);
+    const s1 = await ok<{ seq: number }>(send(h, a, blob(10)), 201);
+    // a page says the relay takes POST /collect
+    const first = await ok<Items & { c?: number }>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    expect(first.c).toBe(1);
+    expect(first.items.map((i) => i.seq)).toEqual([s1.seq]);
+    // nothing to confirm yet: it's a plain collection
+    const same = await ok<Items & { c: number }>(call("POST", `/v1/box/${h.box}/collect`, { key: h.R, body: {} }), 200);
+    expect(same.items.map((i) => i.seq)).toEqual([s1.seq]);
+    expect(same.c).toBe(1);
+
+    const s2 = await ok<{ seq: number }>(send(h, b, blob(20)), 201);
+    // confirm s1 with a's receipt, and get what came after it
+    const next = await ok<Items>(call("POST", `/v1/box/${h.box}/collect`, { key: h.R, body: { upto: s1.seq, receipts: { [a.mid]: "cmVjZWlwdA==" } } }), 200);
+    expect(next.items.map((i) => [i.seq, i.machine, i.data])).toEqual([[s2.seq, b.mid, blob(20)]]);
+    expect(next.more).toBe(false);
+    const ra = await ok<Receipts>(call("GET", `/v1/box/${h.box}/receipts`, { key: a.S, machine: a.mid }), 200);
+    expect(ra.receipts.map((r) => r.data)).toEqual(["cmVjZWlwdA=="]);
+    const left = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+    expect(left.items.map((i) => i.seq)).toEqual([s2.seq]);
+    // `after` past what's confirmed still pages from there
+    const past = await ok<Items>(call("POST", `/v1/box/${h.box}/collect`, { key: h.R, body: { after: s2.seq } }), 200);
+    expect(past.items).toEqual([]);
+
+    // the hub's key only, and the same checks as /done
+    expect(await code(call("POST", `/v1/box/${h.box}/collect`, { key: a.S, body: {} }))).toEqual([401, "unauthorized"]);
+    expect((await call("POST", `/v1/box/${h.box}/collect`, { key: h.R, body: { upto: -1 } })).status).toBe(400);
+    expect((await call("POST", `/v1/box/${h.box}/collect`, { key: h.R, body: { after: "x" } })).status).toBe(400);
+    expect((await call("POST", `/v1/box/${h.box}/collect`, { key: h.R, body: { receipts: { nope: "eA==" } } })).status).toBe(400);
+  });
+
   it("checks keys: read key for the hub, send key and machine for a machine", async () => {
     const h = await newBox();
     const a = await addMachine(h);

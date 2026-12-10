@@ -138,8 +138,9 @@ This section is the contract between the relay and Quotavore.
 | `POST /v1/box/{box}/in` | S | `{"data"}` (sealed batch, ≤ 1 MiB decoded) → 201 `{"seq", "receipts": [{"seq", "data"}], "u"}`. `seq` is the box's own counter; `u`, the percent of the box's day used, paces the machine |
 | `GET /v1/box/{box}/receipts` | S | → 200 `{"receipts": [{"seq", "data"}], "u"}`. For a machine with nothing to send |
 | `POST /v1/box/{box}/receipts/ack` | S | `{"upto"}` → 204. Deletes this machine's receipt if its `seq ≤ upto`. Quotavore 0.6 doesn't call it: a receipt is replaced by the next |
-| `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more"}`. Oldest first, at most 1 MiB and 100 items per response (always at least one item) |
+| `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more", "c": 1}`. Oldest first, at most 1 MiB and 100 items per response (always at least one item). `c`: this relay takes `POST /collect` |
 | `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and replaces each machine's receipt, in one transaction |
+| `POST /v1/box/{box}/collect` | R | `{"after", "upto", "receipts"}` (each optional) → 200, as `GET /in`. `/done` and then `/in` after the larger of `after` and `upto`, in one call: a hub confirms each collection with its next one (Quotavore 0.10.14), so a round costs one call and one counters row less |
 | `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>, "e": <invite requests waiting>}` on connect and whenever either arrives. It answers the text `ping` with `pong`; any other message closes the socket (`1008`). It hibernates while idle. Each upgrade counts as a call of the box |
 
 **Proof of work.** `nonce` is 1 to 32 lowercase hex characters, `day` is `D` from `GET /v1` or the

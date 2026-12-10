@@ -189,6 +189,31 @@ describe("per-box quota", () => {
     for (const n of sent) expect(n, JSON.stringify(sent)).toBeGreaterThan(30);
   });
 
+  it("costs a round one call and a row less when the hub confirms with its next collection", async () => {
+    const round = async (combined: boolean) => {
+      const h = await newBox();
+      const m = await addMachine(h);
+      const before = await inBox(h.box, (x) => ({ ...(x.used as Cost) }));
+      let pending: { upto: number; receipts: Record<string, string> } | null = null;
+      for (let i = 0; i < 20; i++) {
+        await ok(send(h, m, blob(2000)), 201);
+        if (combined) {
+          const page: Items = await ok<Items>(call("POST", `/v1/box/${h.box}/collect`, { key: h.R, body: pending ?? {} }), 200);
+          pending = { upto: page.items[page.items.length - 1].seq, receipts: { [m.mid]: "cmVjZWlwdA==" } };
+        } else {
+          const page = await ok<Items>(call("GET", `/v1/box/${h.box}/in`, { key: h.R }), 200);
+          await ok(call("POST", `/v1/box/${h.box}/done`, { key: h.R, body: { upto: page.items[page.items.length - 1].seq, receipts: { [m.mid]: "cmVjZWlwdA==" } } }), 204);
+        }
+      }
+      const after = await inBox(h.box, (x) => ({ ...(x.used as Cost) }));
+      return { req: after.req - before.req, rw: after.rw - before.rw };
+    };
+    const two = await round(false);
+    const one = await round(true);
+    expect(one.req, JSON.stringify({ one, two })).toBeLessThanOrEqual(two.req - 20);
+    expect(one.rw, JSON.stringify({ one, two })).toBeLessThanOrEqual(two.rw - 20);
+  });
+
   it("gives strangers (wrong keys) their own small allowance, stored, without touching the owner's", async () => {
     const h = await newBox();
     const a = await addMachine(h);

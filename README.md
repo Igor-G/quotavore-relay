@@ -118,6 +118,12 @@ on a hibernating WebSocket, which costs nothing while idle. A user with one othe
 hours a day makes about 150 calls, writes about 300 rows and reads about 5,000. If an allowance runs
 out, machines fall back to direct connections or keep their data until the next day.
 
+A round (a machine's batch, collected and confirmed) costs the box about 2.4 calls and 5.4 rows
+written: the send, then one `POST /collect` that confirms the hub's last collection and takes this
+one (before Quotavore 0.10.14, `GET /in` and `POST /done`: 3.4 and 6.4). A machine left idle with a
+Claude Code session open sends nothing new and so nothing at all, except one batch an hour, which
+also brings its receipts.
+
 So that no one can use the allowance up for everyone:
 
 - **Quotas per box.** Every call is counted against its box: one request, plus the rows SQLite

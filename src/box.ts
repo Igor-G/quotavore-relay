@@ -190,31 +190,36 @@ export class Box extends DurableObject<Cloudflare.Env> {
     );
   }
 
-  /** Items after `after`, oldest first, up to LIMITS.pageBytes and LIMITS.pageItems (always at least one). */
-  async read(readHash: string, after: number): Promise<Out<{ items: Item[]; more: boolean }>> {
+  /**
+   * Items after `after`, oldest first, up to LIMITS.pageBytes and LIMITS.pageItems (always at least
+   * one). `c` says this relay also takes `POST /collect` (see `collect`).
+   */
+  async read(readHash: string, after: number): Promise<Out<{ items: Item[]; more: boolean; c: 1 }>> {
     return this.run(
       () => this.hubKey(readHash),
       () => ({ req: 1, rw: 1, rr: LIMITS.opRowsRead }),
-      () => {
-        const items: Item[] = [];
-        let bytes = 0;
-        let more = false;
-        const rows = this.x<Item & { size: number }>(
-          "SELECT seq, machine, data, size FROM items WHERE seq > ? ORDER BY seq LIMIT ?",
-          after,
-          LIMITS.pageItems + 1,
-        );
-        for (const r of rows) {
-          if (items.length >= LIMITS.pageItems || (items.length > 0 && bytes + r.size > LIMITS.pageBytes)) {
-            more = true;
-            break;
-          }
-          items.push({ seq: r.seq, machine: r.machine, data: r.data });
-          bytes += r.size;
-        }
-        return { s: 200, b: { items, more } };
-      },
+      () => ({ s: 200, b: { ...this.page(after), c: 1 } }),
     );
+  }
+
+  private page(after: number): { items: Item[]; more: boolean } {
+    const items: Item[] = [];
+    let bytes = 0;
+    let more = false;
+    const rows = this.x<Item & { size: number }>(
+      "SELECT seq, machine, data, size FROM items WHERE seq > ? ORDER BY seq LIMIT ?",
+      after,
+      LIMITS.pageItems + 1,
+    );
+    for (const r of rows) {
+      if (items.length >= LIMITS.pageItems || (items.length > 0 && bytes + r.size > LIMITS.pageBytes)) {
+        more = true;
+        break;
+      }
+      items.push({ seq: r.seq, machine: r.machine, data: r.data });
+      bytes += r.size;
+    }
+    return { items, more };
   }
 
   /** Deletes items up to `upto` and queues a receipt for each machine named, in one transaction. */
@@ -222,46 +227,69 @@ export class Box extends DurableObject<Cloudflare.Env> {
     const named = Object.entries(receipts);
     return this.run(
       () => this.hubKey(readHash),
-      () => {
-        const n = this.x<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE seq <= ?", upto).one().n;
-        return { req: 1, rw: n + 2 * named.length + 3, rr: LIMITS.opRowsRead };
-      },
+      () => this.confirmCost(upto, named.length, LIMITS.opRowsRead),
+      async () => (await this.confirm(upto, named)) ?? { s: 204 },
+    );
+  }
+
+  /**
+   * `done` and `read` in one call: confirms what the hub took last time (`upto`, `receipts`; none
+   * is fine) and returns what waits after it. A hub that confirms a page with its next collection
+   * spends one call per collection instead of two, and the counters row is written once.
+   */
+  async collect(readHash: string, after: number, upto: number, receipts: Record<string, string>): Promise<Out<{ items: Item[]; more: boolean; c: 1 }>> {
+    const named = Object.entries(receipts);
+    return this.run(
+      () => this.hubKey(readHash),
+      () => this.confirmCost(upto, named.length, 2 * LIMITS.opRowsRead),
       async () => {
-        const now = Date.now();
-        try {
-          this.ctx.storage.transactionSync(() => {
-            this.x("DELETE FROM items WHERE seq <= ?", upto);
-            if (named.length === 0) return;
-            // receipts take room too, within the box's budget
-            const size = named.reduce((t, [, d]) => t + d.length, 0);
-            if (this.dbFull() || this.usedBytes() + size > LIMITS.boxBytes) throw new Full();
-            const had = new Map<string, number[]>();
-            for (const r of this.x<{ seq: number; machine: string }>("SELECT seq, machine FROM receipts")) {
-              had.set(r.machine, [...(had.get(r.machine) ?? []), r.seq]);
-            }
-            const ms = this.machineMap();
-            for (const [machine, data] of named) {
-              // a machine revoked meanwhile gets nothing
-              if (!ms.has(machine)) continue;
-              // a receipt says everything the hub has from the machine, so only the newest matters:
-              // it replaces the one before
-              const seqs = had.get(machine) ?? [];
-              if (seqs.length === 1) {
-                this.x("UPDATE receipts SET seq = ?, data = ?, ts = ? WHERE seq = ?", this.next(), data, now, seqs[0]);
-              } else {
-                if (seqs.length > 1) this.x("DELETE FROM receipts WHERE machine = ?", machine);
-                this.x("INSERT INTO receipts (seq, machine, data, ts) VALUES (?, ?, ?, ?)", this.next(), machine, data, now);
-              }
-            }
-          });
-        } catch (e) {
-          if (e instanceof Full) return { s: 507 };
-          throw e;
-        }
-        if (named.length > 0) await this.alarmBy(now + LIMITS.expiryMs);
-        return { s: 204 };
+        const refused = await this.confirm(upto, named);
+        if (refused) return refused;
+        return { s: 200, b: { ...this.page(Math.max(after, upto)), c: 1 } };
       },
     );
+  }
+
+  private confirmCost(upto: number, receipts: number, rr: number): Cost {
+    const n = upto > 0 ? this.x<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE seq <= ?", upto).one().n : 0;
+    return { req: 1, rw: n + 2 * receipts + 3, rr };
+  }
+
+  /** The confirming part of `done` and `collect`: null when it's done, or why not (507). */
+  private async confirm(upto: number, named: [string, string][]): Promise<{ s: 507 } | null> {
+    const now = Date.now();
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.x("DELETE FROM items WHERE seq <= ?", upto);
+        if (named.length === 0) return;
+        // receipts take room too, within the box's budget
+        const size = named.reduce((t, [, d]) => t + d.length, 0);
+        if (this.dbFull() || this.usedBytes() + size > LIMITS.boxBytes) throw new Full();
+        const had = new Map<string, number[]>();
+        for (const r of this.x<{ seq: number; machine: string }>("SELECT seq, machine FROM receipts")) {
+          had.set(r.machine, [...(had.get(r.machine) ?? []), r.seq]);
+        }
+        const ms = this.machineMap();
+        for (const [machine, data] of named) {
+          // a machine revoked meanwhile gets nothing
+          if (!ms.has(machine)) continue;
+          // a receipt says everything the hub has from the machine, so only the newest matters:
+          // it replaces the one before
+          const seqs = had.get(machine) ?? [];
+          if (seqs.length === 1) {
+            this.x("UPDATE receipts SET seq = ?, data = ?, ts = ? WHERE seq = ?", this.next(), data, now, seqs[0]);
+          } else {
+            if (seqs.length > 1) this.x("DELETE FROM receipts WHERE machine = ?", machine);
+            this.x("INSERT INTO receipts (seq, machine, data, ts) VALUES (?, ?, ?, ?)", this.next(), machine, data, now);
+          }
+        }
+      });
+    } catch (e) {
+      if (e instanceof Full) return { s: 507 };
+      throw e;
+    }
+    if (named.length > 0) await this.alarmBy(now + LIMITS.expiryMs);
+    return null;
   }
 
   /** The hub's WebSocket. The Worker has already checked the request and put the key's hash in X-Read-Hash. */
