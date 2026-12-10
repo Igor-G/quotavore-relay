@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { DAY, HOUR, LIMITS, ZERO, type Cost } from "../src/util";
+import { load, newCap } from "../src/budget";
 import { addMachine, age, blob, boxStub, call, code, hash, hex, inBox, newBox, ok, send, setMeta } from "./helpers";
 
 type Items = { items: { seq: number; machine: string; data: string }[]; more: boolean };
@@ -324,6 +325,72 @@ describe("items", () => {
 });
 
 describe("budget", () => {
+  it("says how hard the day is being spent: 50 at 80% of the pace that uses exactly the ceiling by midnight", () => {
+    const ceil = { req: 1000, rw: 1000, rr: 1000 };
+    const noon = 10 * DAY + DAY / 2;
+    expect(load({ req: 400, rw: 0, rr: 0 }, ceil, noon)).toBe(50);
+    expect(load({ req: 0, rw: 500, rr: 0 }, ceil, noon)).toBe(70);
+    expect(load({ req: 0, rw: 0, rr: 575 }, ceil, noon)).toBe(85);
+    expect(load({ req: 0, rw: 200, rr: 0 }, ceil, noon)).toBe(25);
+    expect(load({ req: 1000, rw: 0, rr: 0 }, ceil, noon)).toBe(100);
+    // the first three hours count as three: grants drawn at midnight aren't a rush
+    expect(load({ req: 50, rw: 0, rr: 0 }, ceil, 10 * DAY + HOUR)).toBe(25);
+  });
+
+  it("lets new boxes have what older ones won't need, and never less than their share", () => {
+    const ceil = { req: 1000, rw: 1000, rr: 1000 };
+    const share = { req: 1000 * LIMITS.poolNew.req, rw: 1000 * LIMITS.poolNew.rw, rr: 1000 * LIMITS.poolNew.rr };
+    // not known (no day before): the share
+    expect(newCap(ceil, undefined)).toEqual(share);
+    // older boxes had little yesterday: all but a quarter more than that
+    expect(newCap(ceil, { req: 100, rw: 200, rr: 0 })).toEqual({ req: 875, rw: 750, rr: 1000 });
+    // they had most of it: the share
+    expect(newCap(ceil, { req: 900, rw: 900, rr: 900 })).toEqual(share);
+  });
+
+  it("carries what older boxes had into the next day", async () => {
+    const b = env.BUDGET.get(env.BUDGET.idFromName("carry-test"));
+    const day = Math.floor(Date.now() / DAY);
+    const one = { req: 1, rw: 1, rr: 1 };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const inIt = <R>(f: (o: any) => R | Promise<R>) => runInDurableObject(b, f);
+    await inIt(async (o) => {
+      await o.totals();
+      o.t.day = day - 1;
+      o.t.pools.old = { req: 10_000, rw: 20_000, rr: 0 };
+    });
+    // a new box's draw on the new day may take more than the share: older boxes needed 20,000 rows
+    const want = { req: 70_000, rw: 70_000, rr: 70_000 };
+    const r = await b.draw("new", day, null, null, want, one);
+    expect(r.ok && r.grant.rw).toBe(LIMITS.budget.rw - 25_000 - LIMITS.drawCost.rw);
+    expect((await b.totals()).old).toEqual({ req: 10_000, rw: 20_000, rr: 0 });
+  });
+
+  it("slows a box's machines when the relay as a whole is being spent fast, though the box has used little", async () => {
+    const h = await newBox();
+    const a = await addMachine(h);
+    // everyone else has spent the new boxes' share twice as fast as it would last the day
+    const f = Math.max((Date.now() % DAY) / DAY, 0.125);
+    await inBudget(async (b) => {
+      await b.totals();
+      const rw = Math.floor(LIMITS.budget.rw * LIMITS.poolNew.rw * f);
+      b.t.pools.new = { ...b.t.pools.new, rw: b.t.pools.new.rw + rw };
+      b.t.all = { ...b.t.all, rw: b.t.all.rw + rw };
+    });
+    // the box draws again when its grant runs out, and hears how things are
+    await inBox(h.box, (b) => {
+      b.meter.grant = { ...ZERO };
+    });
+    const r = (await ok(send(h, a, blob(1)), 201)) as { u: number; o: number };
+    expect(r.o).toBeLessThan(10);
+    expect(r.u).toBeGreaterThanOrEqual(50);
+    // a new day starts calm
+    await inBox(h.box, (b) => {
+      b.meter.roll(b.meter.day + 1);
+      expect(b.meter.load).toBe(0);
+    });
+  });
+
   it("never grants more than its ceilings, keeps new boxes to their share, and takes back what isn't used", async () => {
     const b = env.BUDGET.get(env.BUDGET.idFromName("pools-test"));
     const day = Math.floor(Date.now() / DAY);

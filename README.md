@@ -111,18 +111,27 @@ shows carries the relay's address, so other machines follow it.
 
 Cloudflare's free plan allows, each day, 100,000 Worker requests, 100,000 Durable Object requests
 (WebSocket messages count 1 for 20), 100,000 rows written and 5,000,000 rows read, and 5 GB of
-storage. Quotavore is built to fit several hundred users or more in that: machines send what's new
-within a minute or two while their box's day has room and less often as it fills (every answer to
-them says how much of the day is used, `u`), the hub collects as often at most and otherwise waits
-on a hibernating WebSocket, which costs nothing while idle. A user with one other machine busy 8
-hours a day makes about 150 calls, writes about 300 rows and reads about 5,000. If an allowance runs
-out, machines fall back to direct connections or keep their data until the next day.
+storage. Quotavore is built to fit several hundred users or more in that: machines send a new
+session within a minute and the rest every 10 minutes while there's room, and less often as their
+box's day fills or the relay as a whole gets busy (every answer to them says how far, `u`); the hub
+collects as often at most and otherwise waits on a hibernating WebSocket, which costs nothing while
+idle. A machine in use 8 hours a day costs about 175 calls and 410 rows written. If an allowance
+runs out, machines fall back to direct connections or keep their data until the next day.
 
 A round (a machine's batch, collected and confirmed) costs the box about 2.4 calls and 5.4 rows
 written: the send, then one `POST /collect` that confirms the hub's last collection and takes this
 one (before Quotavore 0.10.14, `GET /in` and `POST /done`: 3.4 and 6.4). A machine left idle with a
 Claude Code session open sends nothing new and so nothing at all, except one batch an hour, which
 also brings its receipts.
+
+**Sharing it as it fills.** The budget (below) tells each box, with every grant, how hard the day is
+being spent: the share of the ceiling used against the share of the day gone. A box answers `u` as
+the larger of its own share of its quota and that, so as the relay gets busy every machine slows
+down a little (every 30 minutes from 80% of the pace that would spend the day exactly, hourly at
+that pace) instead of all of them being refused for the rest of the day once it's spent. Simulated
+over a UTC day, with users across time zones, each with 1 to 3 machines in use 8 hours a day: 200
+users (273 machines) get news every 15 minutes or so and 300 every half hour, none refused; at 400
+and more, every 30 to 60 minutes, and the budget runs out in the day's last half hour or so.
 
 So that no one can use the allowance up for everyone:
 
@@ -135,8 +144,10 @@ So that no one can use the allowance up for everyone:
 - **One budget for all.** Boxes draw their allowance from a single budget in small grants (30
   requests, 20 rows written, 2,000 read), good for one UTC day; a box gives back what it didn't use
   at its next draw. The budget stops at `BUDGET_*` (80% of the free plan). Boxes younger than 7
-  days share at most 20% of it (30% of the rows written), and nameplates their own small share, so a crowd of new boxes can't
-  starve the boxes people have used for weeks. When the budget is spent, calls get
+  days share 20% of it (30% of the rows written), or everything older boxes won't need (all but a
+  quarter more than they were granted the day before) if that's more, and nameplates their own
+  small share: a crowd of new boxes can't starve the boxes people have used for weeks, and when
+  few of those are around (a launch) new boxes needn't wait for them. When the budget is spent, calls get
   `429 {"error": "busy", "until": <next midnight UTC>}`: machines keep their data, hubs try again
   the next day.
 - **Signed box IDs.** A box ID is derived from the hash of the hub's read key and carries an HMAC
@@ -153,9 +164,9 @@ So that no one can use the allowance up for everyone:
   answers the same caller itself until then, without waking the Durable Object.
 
 The worst one address can do in a day is make 3 boxes and use their quotas (1,800 requests, 3,600
-rows written, 120,000 rows read), plus 600 nameplate calls. Using up the share for new boxes takes
-about 20 boxes, so 7 addresses, and using up the nameplates' share takes 20; the rest of the
-budget is still there for older boxes.
+rows written, 120,000 rows read), plus 600 nameplate calls. Using up what new boxes may have takes
+at least 20 boxes, so 7 addresses, and using up the nameplates' share takes 20; older boxes keep
+a quarter more than they had the day before.
 
 What code can't protect is the **Worker requests** themselves: Cloudflare counts each one before
 any code runs, and the rate limit above (120 a minute per address) is best effort, counted per

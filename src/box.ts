@@ -9,7 +9,7 @@ type Who = "hub" | "machine" | "invite" | null;
 /** The day's counters, stored in meta under "q" after every call the box takes: what it used, and
  * what's left of its grant (`g`, from pool `p`), so a box Cloudflare unloads between calls (every
  * few seconds while its hub's WebSocket hibernates) picks up exactly where it was. */
-type Day = { d: number; req: number; rw: number; rr: number; bad: number; np: number; g?: Cost; p?: Pool | null };
+type Day = { d: number; req: number; rw: number; rr: number; bad: number; np: number; g?: Cost; p?: Pool | null; l?: number };
 
 /** Thrown inside a transaction to undo it when the box is full. */
 class Full extends Error {}
@@ -312,7 +312,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
         const [client, server] = Object.values(new WebSocketPair());
         this.ctx.acceptWebSocket(server);
         server.serializeAttachment({ k: open.length ? order(open[open.length - 1]) + 1 : 1 });
-        server.send(JSON.stringify({ n: this.waiting(), e: this.enrollWaiting(), u: this.usedPct() }));
+        server.send(JSON.stringify({ n: this.waiting(), e: this.enrollWaiting(), u: this.usedPct(), o: this.ownPct() }));
         return { s: 101, b: client };
       },
     );
@@ -346,7 +346,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
 
   // ---- machines (send key) ----
 
-  async send(id: string, sendHash: string, data: string, size: number): Promise<Out<{ seq: number; receipts: Receipt[]; u: number }>> {
+  async send(id: string, sendHash: string, data: string, size: number): Promise<Out<{ seq: number; receipts: Receipt[]; u: number; o: number }>> {
     return this.run(
       () => this.machineKey(id, sendHash),
       () => ({ req: 1, rw: 3, rr: LIMITS.opRowsRead }),
@@ -368,16 +368,16 @@ export class Box extends DurableObject<Cloudflare.Env> {
         await this.alarmBy(now + LIMITS.expiryMs);
         this.notify(q.n + 1);
         // how much of the box's day is used: the machine sends less often as it fills
-        return { s: 201, b: { seq, receipts: this.receiptsOf(id), u: this.usedPct() } };
+        return { s: 201, b: { seq, receipts: this.receiptsOf(id), u: this.usedPct(), o: this.ownPct() } };
       },
     );
   }
 
-  async receipts(id: string, sendHash: string): Promise<Out<{ receipts: Receipt[]; u: number }>> {
+  async receipts(id: string, sendHash: string): Promise<Out<{ receipts: Receipt[]; u: number; o: number }>> {
     return this.run(
       () => this.machineKey(id, sendHash),
       () => ({ req: 1, rw: 0, rr: LIMITS.opRowsRead }),
-      () => ({ s: 200, b: { receipts: this.receiptsOf(id), u: this.usedPct() } }),
+      () => ({ s: 200, b: { receipts: this.receiptsOf(id), u: this.usedPct(), o: this.ownPct() } }),
     );
   }
 
@@ -661,8 +661,17 @@ export class Box extends DurableObject<Cloudflare.Env> {
     this.setMeta("q", JSON.stringify(q));
   }
 
-  /** How much of today's quota the box has used, in percent (its most used part). */
+  /**
+   * What machines pace by (`u`): how much of today's quota the box has used, in percent (its most
+   * used part), or how hard the relay's day is being spent (`load` in budget.ts), whichever is more.
+   * Since the relay is shared, the second slows everyone a little before anyone is refused.
+   */
   private usedPct(): number {
+    return Math.max(this.ownPct(), this.meter.load);
+  }
+
+  /** How much of today's quota the box has used, in percent (`o`, for showing). */
+  private ownPct(): number {
     const quota = this.young() ? LIMITS.quotaYoung : LIMITS.quotaOld;
     const f = Math.max(this.used.req / quota.req, this.used.rw / quota.rw, this.used.rr / quota.rr);
     return Math.min(100, Math.ceil(f * 100));
@@ -697,7 +706,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
         this.bad = q.bad;
         this.plates = q.np;
         // stored before grants were (they counted it as used): no grant then
-        if (q.g) this.meter.restore(this.day, q.g, q.p ?? null);
+        if (q.g) this.meter.restore(this.day, q.g, q.p ?? null, q.l ?? 0);
       }
     } catch {
       // unreadable: start the day from nothing
@@ -819,7 +828,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
   private notify(n?: number): void {
     const sockets = this.ctx.getWebSockets();
     if (sockets.length === 0) return;
-    const msg = JSON.stringify({ n: n ?? this.waiting(), e: this.enrollWaiting(), u: this.usedPct() });
+    const msg = JSON.stringify({ n: n ?? this.waiting(), e: this.enrollWaiting(), u: this.usedPct(), o: this.ownPct() });
     for (const ws of sockets) {
       try {
         ws.send(msg);
