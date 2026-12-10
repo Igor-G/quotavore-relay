@@ -198,6 +198,27 @@ async function route(req: Request, env: Env): Promise<Response> {
       else if (o.s === 429 && o.scope === "key" && o.until !== undefined) remember(`s:${box}`, { until: o.until, status: 429 });
       return respond(o);
     };
+    /** Hands a WebSocket upgrade to the box, with what the Worker checked in `headers` (never the key). */
+    const socket = async (req: Request, headers: Record<string, string>, who: string): Promise<Response> => {
+      if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return err(400);
+      const h = new Headers(req.headers);
+      for (const k of ["authorization", "x-read-hash", "x-send-hash", "x-machine"]) h.delete(k);
+      for (const [k, v] of Object.entries(headers)) h.set(k, v);
+      const res = await stub().fetch(new Request(req.url, { method: "GET", headers: h }));
+      if (res.status === 101) {
+        keep(worked, `${box}:${who}`, true);
+        return res;
+      }
+      const o: Out = { s: res.status, scope: (res.headers.get("x-scope") as Scope | null) ?? undefined };
+      try {
+        const b = (await res.json()) as { error?: string; until?: number };
+        o.e = b.error;
+        o.until = b.until;
+      } catch {
+        // no body
+      }
+      return answer(o, who);
+    };
 
     // invites: the hub (read key) sets the invite's key and answers; a machine (invite key) asks
     if (p[3] === "enroll" || (p[3] === "enrollments" && p.length === 4)) return enroll(req, p, stub, answer);
@@ -222,26 +243,8 @@ async function route(req: Request, env: Env): Promise<Response> {
           return done(req, rh, stub, answer);
         case "POST collect":
           return collect(req, rh, stub, answer);
-        case "GET ws": {
-          if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return err(400);
-          const headers = new Headers(req.headers);
-          headers.set("x-read-hash", rh);
-          headers.delete("authorization");
-          const res = await stub().fetch(new Request(req.url, { method: "GET", headers }));
-          if (res.status === 101) {
-            keep(worked, `${box}:${rh}`, true);
-            return res;
-          }
-          const o: Out = { s: res.status, scope: (res.headers.get("x-scope") as Scope | null) ?? undefined };
-          try {
-            const b = (await res.json()) as { error?: string; until?: number };
-            o.e = b.error;
-            o.until = b.until;
-          } catch {
-            // no body
-          }
-          return answer(o, rh);
-        }
+        case "GET ws":
+          return socket(req, { "x-read-hash": rh }, rh);
         case "POST nameplate": {
           const ok: Out = await stub().nameplate(rh);
           if (ok.s !== 204) return answer(ok, rh);
@@ -263,7 +266,7 @@ async function route(req: Request, env: Env): Promise<Response> {
 
     // calls with a machine's send key
     const sendCall = `${m} ${rest}`;
-    if (sendCall === "POST in" || sendCall === "GET receipts" || sendCall === "POST receipts/ack") {
+    if (sendCall === "POST in" || sendCall === "GET receipts" || sendCall === "POST receipts/ack" || sendCall === "GET live") {
       const key = bearer(req);
       const machine = req.headers.get("x-machine");
       if (!key || machine === null) return err(401);
@@ -273,6 +276,8 @@ async function route(req: Request, env: Env): Promise<Response> {
       const mine = recall(`k:${box}:${who}`) ?? strangerWait(box, who);
       if (mine) return mine;
       if (sendCall === "GET receipts") return answer(await stub().receipts(machine, sh), who);
+      // the machine's own WebSocket: batches go over it to the hub while the hub is there
+      if (sendCall === "GET live") return socket(req, { "x-send-hash": sh, "x-machine": machine }, who);
       if (sendCall === "POST receipts/ack") {
         const body = await readJson(req, BODY.small);
         if ("s" in body) return err(body.s);

@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { Meter, type Pool } from "./budget";
-import { HOUR, LIMITS, MINUTE, ZERO, add, err, fits, most, nextDay, respond, same, sub, utcDay, type Cost, type Out } from "./util";
+import { HOUR, LIMITS, MINUTE, ZERO, add, b64len, err, fits, isMachine, most, nextDay, respond, same, sub, utcDay, type Cost, type Out } from "./util";
 
 type Receipt = { seq: number; data: string };
 type Item = { seq: number; machine: string; data: string };
@@ -10,6 +10,30 @@ type Who = "hub" | "machine" | "invite" | null;
  * what's left of its grant (`g`, from pool `p`), so a box Cloudflare unloads between calls (every
  * few seconds while its hub's WebSocket hibernates) picks up exactly where it was. */
 type Day = { d: number; req: number; rw: number; rr: number; bad: number; np: number; g?: Cost; p?: Pool | null; l?: number };
+
+/** What a WebSocket carries through hibernation: the order the hub's were accepted in (`k`), whose
+ * it is (a machine's, `m`; else the hub's, which takes batches over it with `live`), when it
+ * opened (`at`), and the day's counters after the last message (`q`, see `message`). Up to 16 KiB;
+ * gone with the socket. */
+type Att = { k: number; m?: string; live?: 1; at?: number; q?: Day };
+
+const att = (ws: WebSocket): Att => (ws.deserializeAttachment() as Att | null) ?? { k: 0 };
+
+function shut(ws: WebSocket, code: number, reason: string): void {
+  try {
+    ws.close(code, reason);
+  } catch {
+    // already closing
+  }
+}
+
+function send(ws: WebSocket, msg: string): void {
+  try {
+    ws.send(msg);
+  } catch {
+    // closed meanwhile
+  }
+}
 
 /** Thrown inside a transaction to undo it when the box is full. */
 class Full extends Error {}
@@ -74,6 +98,8 @@ export class Box extends DurableObject<Cloudflare.Env> {
   /** the most any call has used beyond the worst case it was admitted for (tests check it stays
    * at or below zero: if it didn't, the grant could be overspent) */
   private over: Cost = { req: -Infinity, rw: -Infinity, rr: -Infinity };
+  /** messages since the counters were last stored */
+  private unsaved = 0;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -185,6 +211,7 @@ export class Box extends DurableObject<Cloudflare.Env> {
           this.x("DELETE FROM machines WHERE id = ?", id);
         });
         this.machineMap().delete(id);
+        for (const ws of this.ctx.getWebSockets(`m:${id}`)) shut(ws, 1000, "revoked");
         return { s: 204 };
       },
     );
@@ -292,55 +319,226 @@ export class Box extends DurableObject<Cloudflare.Env> {
     return null;
   }
 
-  /** The hub's WebSocket. The Worker has already checked the request and put the key's hash in X-Read-Hash. */
+  // ---- WebSockets ----
+  //
+  // The hub keeps one open (with the read key) to hear when something waits. A machine may keep
+  // one too (with its send key, `live`): while the hub's says it takes batches (`?live=1`) and has
+  // pinged lately, a machine's batch goes over its socket and the box passes it straight to the
+  // hub, and the hub's receipt straight back, storing neither. Messages cost a twentieth of a
+  // request and no rows, where a stored batch costs a request and three rows on each side. While
+  // the hub is away (asleep, offline), machines are told so and keep their batches.
+
+  /** A WebSocket: the hub's (read key, Worker sets X-Read-Hash) or a machine's (send key,
+   * X-Send-Hash and X-Machine). */
   async fetch(req: Request): Promise<Response> {
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return err(400);
-    const o = await this.run<WebSocket>(
-      () => this.hubKey(req.headers.get("x-read-hash") ?? ""),
-      () => ({ req: 1, rw: 1, rr: LIMITS.opRowsRead }),
-      () => {
-        // each socket carries the order it was accepted in; beyond the cap, the oldest go
-        const order = (ws: WebSocket) => (ws.deserializeAttachment() as { k?: number } | null)?.k ?? 0;
-        const open = this.ctx.getWebSockets().sort((a, b) => order(a) - order(b));
-        for (const old of open.slice(0, Math.max(0, open.length - (LIMITS.sockets - 1)))) {
-          try {
-            old.close(1000, "replaced");
-          } catch {
-            // already closing
-          }
-        }
-        const [client, server] = Object.values(new WebSocketPair());
-        this.ctx.acceptWebSocket(server);
-        server.serializeAttachment({ k: open.length ? order(open[open.length - 1]) + 1 : 1 });
-        server.send(JSON.stringify({ n: this.waiting(), e: this.enrollWaiting(), u: this.usedPct(), o: this.ownPct() }));
-        return { s: 101, b: client };
-      },
-    );
+    const sendHash = req.headers.get("x-send-hash");
+    const o =
+      sendHash === null
+        ? await this.hubSocket(req.headers.get("x-read-hash") ?? "", new URL(req.url).searchParams.get("live") === "1")
+        : await this.machineSocket(req.headers.get("x-machine") ?? "", sendHash);
     if (o.s === 101) return new Response(null, { status: 101, webSocket: o.b! });
     const res = respond(o);
     if (o.scope) res.headers.set("x-scope", o.scope);
     return res;
   }
 
-  /** Only "ping" is expected, and the auto-response answers it without waking the box. Anything
-   * else closes the socket: messages are billed, and the box has nothing to say to them. */
+  private hubSocket(readHash: string, live: boolean): Promise<Out<WebSocket>> {
+    return this.run<WebSocket>(
+      () => this.hubKey(readHash),
+      () => ({ req: 1, rw: 1, rr: LIMITS.opRowsRead }),
+      () => {
+        const before = this.hubState();
+        // each socket carries the order it was accepted in; beyond the cap, the oldest go
+        const open = this.ctx.getWebSockets("hub").sort((a, b) => att(a).k - att(b).k);
+        for (const old of open.slice(0, Math.max(0, open.length - (LIMITS.sockets - 1)))) shut(old, 1000, "replaced");
+        const [client, server] = Object.values(new WebSocketPair());
+        this.ctx.acceptWebSocket(server, ["hub"]);
+        const a: Att = { k: open.length ? att(open[open.length - 1]).k + 1 : 1, at: Date.now() };
+        if (live) a.live = 1;
+        server.serializeAttachment(a);
+        const hello: Record<string, unknown> = { n: this.waiting(), e: this.enrollWaiting(), u: this.usedPct(), o: this.ownPct() };
+        // which machines are there now (then `on` and `off` as they come and go)
+        if (live) hello.m = this.present();
+        server.send(JSON.stringify(hello));
+        if (this.hubState() !== before) this.toMachines();
+        return { s: 101, b: client };
+      },
+    );
+  }
+
+  private machineSocket(id: string, sendHash: string): Promise<Out<WebSocket>> {
+    return this.run<WebSocket>(
+      () => this.machineKey(id, sendHash),
+      () => ({ req: 1, rw: 1, rr: LIMITS.opRowsRead }),
+      () => {
+        // one per machine: a new one replaces the last
+        for (const old of this.ctx.getWebSockets(`m:${id}`)) shut(old, 1000, "replaced");
+        const [client, server] = Object.values(new WebSocketPair());
+        this.ctx.acceptWebSocket(server, ["m", `m:${id}`]);
+        server.serializeAttachment({ k: 0, m: id, at: Date.now() } satisfies Att);
+        server.send(this.hubNote());
+        // a receipt stored while it was away
+        const r = this.receiptsOf(id).pop();
+        if (r) server.send(JSON.stringify({ t: "receipt", data: r.data }));
+        this.toHubs({ t: "on", m: id });
+        return { s: 101, b: client };
+      },
+    );
+  }
+
+  /** "ping" is answered without waking the box (the auto-response); this sees anything else. */
   async webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer): Promise<void> {
     if (msg === "ping") {
       ws.send("pong");
       return;
     }
+    const a = att(ws);
+    let v: Record<string, unknown> | null = null;
     try {
-      ws.close(1008, "unexpected message");
+      if (typeof msg === "string") v = JSON.parse(msg);
     } catch {
-      // already closing
+      // not JSON
+    }
+    if (a.m !== undefined && v?.t === "batch" && (b64len(v.data) ?? Infinity) <= LIMITS.itemBytes) return this.batch(ws, a.m, v.data as string);
+    if (a.m === undefined && a.live && v?.t === "receipt" && isMachine(v.m) && (b64len(v.data) ?? Infinity) <= LIMITS.receiptBytes) {
+      return this.receipt(ws, v.m, v.data as string);
+    }
+    // nothing else is expected, and messages are billed
+    shut(ws, 1008, "unexpected message");
+  }
+
+  /** A machine's batch: to the hub, or back to the machine with word that the hub is away. */
+  private batch(ws: WebSocket, id: string, data: string): Promise<void> {
+    return this.message(ws, ZERO, () => {
+      const hub = this.liveHub();
+      if (hub && this.machineMap().has(id)) hub.send(JSON.stringify({ t: "batch", m: id, data }));
+      else ws.send(this.hubNote());
+    });
+  }
+
+  /** The hub's receipt for a machine: straight to it, or stored for it when it's gone. */
+  private receipt(ws: WebSocket, id: string, data: string): Promise<void> {
+    const there = this.ctx.getWebSockets(`m:${id}`);
+    if (there.length === 0) return this.message(ws, () => this.confirmCost(0, 1, LIMITS.opRowsRead), async () => void (await this.confirm(0, [[id, data]])));
+    return this.message(
+      ws,
+      () => ({ req: 0, rw: this.x<{ n: number }>("SELECT COUNT(*) AS n FROM receipts WHERE machine = ?", id).one().n, rr: LIMITS.opRowsRead }),
+      () => {
+        const msg = JSON.stringify({ t: "receipt", data, u: this.usedPct(), o: this.ownPct() });
+        for (const s of there) send(s, msg);
+        // a stored one is older: it shouldn't come back when the machine reconnects
+        this.x("DELETE FROM receipts WHERE machine = ?", id);
+      },
+    );
+  }
+
+  /**
+   * One message, metered like a call (`run`) but a twentieth of a request, and without storing the
+   * counters every time: they travel in the sockets' attachments, which outlast hibernation, and
+   * are stored every `msgSaveEvery` messages and when a socket closes.
+   */
+  private async message(ws: WebSocket, need: Cost | (() => Cost), body: () => void | Promise<void>): Promise<void> {
+    if (!this.has()) {
+      this.take();
+      shut(ws, 1000, "deleted");
+      return;
+    }
+    this.roll();
+    const worst = add(add(typeof need === "function" ? need() : need, LIMITS.msgCost), COUNTERS);
+    let save = false;
+    try {
+      const no = await this.admit(worst);
+      if (no) {
+        send(ws, JSON.stringify({ t: "busy", until: no.until, u: this.usedPct(), o: this.ownPct() }));
+        return;
+      }
+      await body();
+    } finally {
+      save = ++this.unsaved >= LIMITS.msgSaveEvery;
+      const m = add(add(this.take(), LIMITS.msgCost), save ? COUNTERS : ZERO);
+      this.meter.spend(m);
+      this.used = add(this.used, m);
+      this.over = most(this.over, sub(m, worst));
+      if (save) this.saveDay();
+      else this.stamp(ws);
     }
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
-    try {
-      ws.close(code === 1005 ? 1000 : code, reason);
-    } catch {
-      // the runtime already answered the close
+    shut(ws, code === 1005 ? 1000 : code, reason);
+    this.closed(ws);
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.closed(ws);
+  }
+
+  /** A socket went: the hub hears a machine left, machines hear the hub did; and counters that
+   * travelled only with the sockets are stored. */
+  private closed(ws: WebSocket): void {
+    const a = att(ws);
+    if (a.m !== undefined) {
+      if (!this.ctx.getWebSockets(`m:${a.m}`).some((s) => s !== ws)) this.toHubs({ t: "off", m: a.m });
+    } else this.toMachines(ws); // (the closing socket may already be out of the list: no telling what changed)
+    if (this.unsaved > 0 && this.has()) {
+      this.roll();
+      this.settle(true, false, true);
+    }
+  }
+
+  /** The hub socket batches go to: the newest that takes them and has pinged lately. */
+  private liveHub(except?: WebSocket): WebSocket | null {
+    let best: WebSocket | null = null;
+    for (const ws of this.ctx.getWebSockets("hub")) {
+      if (ws === except || !att(ws).live || !this.fresh(ws)) continue;
+      if (!best || att(ws).k > att(best).k) best = ws;
+    }
+    return best;
+  }
+
+  /** What machines do: send over their sockets (`live`), as before (`old`: the hub's app is older
+   * and collects stored batches), or keep them (`away`). */
+  private hubState(except?: WebSocket): "live" | "old" | "away" {
+    if (this.liveHub(except)) return "live";
+    return this.ctx.getWebSockets("hub").some((ws) => ws !== except && this.fresh(ws)) ? "old" : "away";
+  }
+
+  private fresh(ws: WebSocket): boolean {
+    const pinged = this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0;
+    return Math.max(pinged, att(ws).at ?? 0) > Date.now() - LIMITS.hubQuietMs;
+  }
+
+  private hubNote(except?: WebSocket): string {
+    return JSON.stringify({ t: "hub", s: this.hubState(except), u: this.usedPct(), o: this.ownPct() });
+  }
+
+  /** Tells every machine's socket where the hub is. Outgoing messages are free. */
+  private toMachines(except?: WebSocket): void {
+    const msg = this.hubNote(except);
+    for (const ws of this.ctx.getWebSockets("m")) send(ws, msg);
+  }
+
+  /** Tells the hub's sockets that take batches. */
+  private toHubs(v: unknown): void {
+    const msg = JSON.stringify(v);
+    for (const ws of this.ctx.getWebSockets("hub")) if (att(ws).live) send(ws, msg);
+  }
+
+  /** Machines with a socket open. */
+  private present(): string[] {
+    return [...new Set(this.ctx.getWebSockets("m").map((ws) => att(ws).m!))];
+  }
+
+  /** The day's counters into the attachments of this socket and the hub's (no rows written). */
+  private stamp(ws: WebSocket): void {
+    const q = this.dayNow();
+    for (const s of new Set([ws, ...this.ctx.getWebSockets("hub")])) {
+      try {
+        s.serializeAttachment({ ...att(s), q });
+      } catch {
+        // closed meanwhile
+      }
     }
   }
 
@@ -657,8 +855,12 @@ export class Box extends DurableObject<Cloudflare.Env> {
 
   /** Stores the day's counters, and what's left of the grant, in one meta row. */
   private saveDay(): void {
-    const q: Day = { d: this.day, ...this.used, bad: this.bad, np: this.plates, ...this.meter.held() };
-    this.setMeta("q", JSON.stringify(q));
+    this.setMeta("q", JSON.stringify(this.dayNow()));
+    this.unsaved = 0;
+  }
+
+  private dayNow(): Day {
+    return { d: this.day, ...this.used, bad: this.bad, np: this.plates, ...this.meter.held() };
   }
 
   /**
@@ -700,8 +902,18 @@ export class Box extends DurableObject<Cloudflare.Env> {
     for (const r of this.x<{ k: string; v: SqlStorageValue }>("SELECT k, v FROM meta")) this.meta.set(r.k, r.v);
     this.roll();
     try {
-      const q = JSON.parse(String(this.meta.get("q") ?? "null")) as Day | null;
-      if (q && q.d === this.day) {
+      let q = JSON.parse(String(this.meta.get("q") ?? "null")) as Day | null;
+      if (q?.d !== this.day) q = null;
+      // messages since then counted only in the sockets' attachments: the furthest along wins
+      // (what's used only grows in a day)
+      for (const ws of this.ctx.getWebSockets()) {
+        const a = att(ws).q;
+        if (a?.d === this.day && a.req > (q?.req ?? -1)) {
+          q = a;
+          this.unsaved = 1;
+        }
+      }
+      if (q) {
         this.used = { req: q.req, rw: q.rw, rr: q.rr };
         this.bad = q.bad;
         this.plates = q.np;
@@ -825,8 +1037,9 @@ export class Box extends DurableObject<Cloudflare.Env> {
     return this.x<{ n: number }>("SELECT COUNT(*) AS n FROM items").one().n;
   }
 
+  /** Tells the hub's sockets what waits. */
   private notify(n?: number): void {
-    const sockets = this.ctx.getWebSockets();
+    const sockets = this.ctx.getWebSockets("hub");
     if (sockets.length === 0) return;
     const msg = JSON.stringify({ n: n ?? this.waiting(), e: this.enrollWaiting(), u: this.usedPct(), o: this.ownPct() });
     for (const ws of sockets) {

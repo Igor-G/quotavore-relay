@@ -141,7 +141,8 @@ This section is the contract between the relay and Quotavore.
 | `GET /v1/box/{box}/in?after={seq}` | R | → 200 `{"items": [{"seq", "machine", "data"}], "more", "c": 1}`. Oldest first, at most 1 MiB and 100 items per response (always at least one item). `c`: this relay takes `POST /collect` |
 | `POST /v1/box/{box}/done` | R | `{"upto", "receipts": {"<machine_id>": "<data>"}}` → 204. Deletes items with `seq ≤ upto` and replaces each machine's receipt, in one transaction |
 | `POST /v1/box/{box}/collect` | R | `{"after", "upto", "receipts"}` (each optional) → 200, as `GET /in`. `/done` and then `/in` after the larger of `after` and `upto`, in one call: a hub confirms each collection with its next one (Quotavore 0.10.14), so a round costs one call and one counters row less |
-| `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>, "e": <invite requests waiting>, "u", "o"}` (`u` and `o` as for `POST /in`) on connect and whenever either arrives. It answers the text `ping` with `pong`; any other message closes the socket (`1008`). It hibernates while idle. Each upgrade counts as a call of the box |
+| `GET /v1/box/{box}/ws` | R | WebSocket upgrade. The relay sends `{"n": <items waiting>, "e": <invite requests waiting>, "u", "o"}` (`u` and `o` as for `POST /in`) on connect and whenever either arrives. It answers the text `ping` with `pong`; any other message closes the socket (`1008`). It hibernates while idle. Each upgrade counts as a call of the box. With `?live=1` (Quotavore 0.10.15) the hub also takes batches over it: the first message adds `"m": [<machines with a socket open>]`, then `{"t": "on"\|"off", "m"}` as they come and go, `{"t": "batch", "m", "data"}` for each batch a machine sends; the hub answers `{"t": "receipt", "m", "data"}` |
+| `GET /v1/box/{box}/live` | S | A machine's WebSocket upgrade (Quotavore 0.10.15). The relay sends `{"t": "hub", "s": "live"\|"old"\|"away", "u", "o"}` on connect and when the hub's sockets come and go (`old`: the hub's app collects stored batches; `away`: no hub socket has pinged in 150 seconds), then a receipt stored while it was away, `{"t": "receipt", "data"}`. While `live`, the machine sends `{"t": "batch", "data"}` and the relay passes it to the hub's newest live socket without storing it, and the hub's receipt back (`{"t": "receipt", "data", "u", "o"}`), storing that only if the machine's socket is gone. A batch while the hub is away gets `{"t": "hub", "s": "away"}` back. Each message counts as a twentieth of a call, with no row written; `{"t": "busy", "until"}` if the box's day is spent. One per machine: a new one closes the last |
 
 **Proof of work.** `nonce` is 1 to 32 lowercase hex characters, `day` is `D` from `GET /v1` or the
 day before, and `sha256("quotavore-box:" + read_hash + ":" + day + ":" + nonce)` must start with at
@@ -183,7 +184,7 @@ least `bits` zero bits. It's checked before any counter is touched. The box ID f
   hasn't received an item 14 days after it was made.
 - Abandoned boxes: a box whose hub hasn't called for 90 days deletes itself.
 - Every call from the hub updates "hub last seen" (written at most once a day).
-- At most 4 WebSockets per box; a new one closes the oldest.
+- At most 4 hub WebSockets per box (a new one closes the oldest), and one per machine.
 - The Worker rejects malformed IDs, a missing key and oversized bodies before it wakes a mailbox.
 
 ### Nameplates, for pairing across the internet
@@ -271,6 +272,19 @@ and the answer to the machine's one-time key, so the relay can read neither.
 
 **How the hub collects:** it holds the WebSocket open while awake. It collects on connect and when
 told to. If the socket can't stay open, it polls every 15 minutes.
+
+**Live (Quotavore 0.10.15):** each machine keeps a WebSocket of its own open too. While the hub's is
+there, a machine's batch goes over its socket and the relay passes it straight to the hub, and the
+receipt straight back: no row stored or written, a twentieth of a call per message, so a round costs
+about a tenth of a call instead of 2.4 calls and 5.4 rows. Machines then send a new session within 15
+seconds and the rest every 2 minutes (slower as the day fills, `relay::pace_live`). While the hub is
+away (no socket, or none that pinged in 150 seconds: asleep or offline), machines keep their
+batches, trying again every 5 minutes if they have something new (a hub that wakes on the same
+connection isn't announced again; one that notices it slept reconnects), and after 3 hours away
+store one batch at most every 3 hours, so their data still arrives if the two machines are never on
+together. A hub or machine from before 0.10.15, or one that can't open its socket, works as before.
+The box's counters travel in the sockets' attachments between messages (no row written), and are
+stored every 200 messages and when a socket closes.
 
 **First sync over the relay:** a new machine sends only rows from its last 3 days, in batches of at
 most 1 MiB, one batch waiting at a time while the relay is full. Older history stays on that

@@ -41,8 +41,17 @@ export const LIMITS = {
   unfedMs: 14 * DAY,
   /** "hub last seen" is written at most this often */
   seenEveryMs: DAY,
-  /** hibernating WebSockets kept per box */
+  /** the hub's hibernating WebSockets kept per box (each machine has one more of its own, see
+   * `live` in box.ts) */
   sockets: 4,
+  /** a message on a WebSocket: Cloudflare counts one request per 20 (pings answered without
+   * waking the box are free) */
+  msgCost: { req: 0.05, rw: 0, rr: 0 } as Cost,
+  /** a hub socket that hasn't pinged for this long (it pings every 50 seconds) is taken for gone:
+   * its machine is asleep or offline, and machines keep their batches */
+  hubQuietMs: 150_000,
+  /** messages between stores of the day's counters (in between, they travel with the sockets) */
+  msgSaveEvery: 200,
 
   /**
    * Each box's allowance per UTC day: every call into it counts one request plus the SQLite rows

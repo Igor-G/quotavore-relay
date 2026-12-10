@@ -124,6 +124,16 @@ one (before Quotavore 0.10.14, `GET /in` and `POST /done`: 3.4 and 6.4). A machi
 Claude Code session open sends nothing new and so nothing at all, except one batch an hour, which
 also brings its receipts.
 
+**Live (Quotavore 0.10.15).** Each machine also keeps a hibernating WebSocket to its box. While the
+hub's socket is there, a batch goes over the machine's socket and the box passes it straight to the
+hub, and the receipt straight back, storing neither: a round costs two WebSocket messages, a tenth of
+a call, and no rows, so machines send every 2 minutes (a new session within 15 seconds). While the hub
+is away (asleep or offline), machines keep their batches instead of storing them, and send them when
+it's back; after 3 hours away they store one at most every 3 hours, in case the two are never on at
+the same time. The box's day counters ride in the sockets' attachments between messages instead of
+being written after each one. Older apps, and anything that can't open a socket, use the stored way
+above.
+
 **Sharing it as it fills.** The budget (below) tells each box, with every grant, how hard the day is
 being spent: the share of the ceiling used against the share of the day gone. A box answers `u` as
 the larger of its own share of its quota and that, so as the relay gets busy every machine slows
