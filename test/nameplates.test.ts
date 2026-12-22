@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { KiB, LIMITS } from "../src/util";
-import { blob, call, code, hash, hex, inBox, newBox, ok, type Hub } from "./helpers";
+import { blob, call, code, hash, hex, inBox, newBox, ok, roomInMinute, type Hub } from "./helpers";
 
 const plates = () => env.NAMEPLATES.get(env.NAMEPLATES.idFromName("all"));
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -205,6 +205,7 @@ describe("nameplates", () => {
 
   it("limits a joiner's calls per address per minute, so nameplates can't be scanned", async () => {
     // PLATE is 60 a minute in the tests
+    await roomInMinute();
     for (let i = 0; i < 60; i++) expect((await code(call("GET", `/v1/nameplate/${1 + i}/joiner`, { ip: "198.51.100.30" })))[0]).not.toBe(429);
     expect(await code(call("GET", `/v1/nameplate/1/joiner`, { ip: "198.51.100.30" }))).toEqual([429, "rate_limited"]);
     expect((await code(call("GET", `/v1/nameplate/1/joiner`, { ip: "198.51.100.31" })))[0]).not.toBe(429);
@@ -213,6 +214,7 @@ describe("nameplates", () => {
   it("limits the hub side per address too", async () => {
     const h = await newBox();
     const n = await plate(h);
+    await roomInMinute();
     for (let i = 0; i < 60; i++) {
       expect((await code(call("GET", `/v1/nameplate/${n}/hub`, { key: hex(32), ip: "198.51.100.40" })))[0]).toBe(404);
     }
@@ -330,6 +332,7 @@ describe("nameplates", () => {
   });
 
   it("limits deleting nameplates per address like the other nameplate calls", async () => {
+    await roomInMinute();
     for (let i = 0; i < 60; i++) expect((await code(call("DELETE", `/v1/nameplate/${1 + i}`, { key: hex(32), ip: "198.51.100.50" })))[0]).toBe(404);
     expect(await code(call("DELETE", `/v1/nameplate/1`, { key: hex(32), ip: "198.51.100.50" }))).toEqual([429, "rate_limited"]);
   });

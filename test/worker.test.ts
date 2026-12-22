@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { listDurableObjectIds, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { addressBucket, rateKey, rated } from "../src/util";
-import { addMachine, boxIdOf, call, code, hash, hex, newBox, ok, proof, randomIp } from "./helpers";
+import { addMachine, boxIdOf, call, code, hash, hex, newBox, ok, proof, randomIp, roomInMinute } from "./helpers";
 
 const today = () => Math.floor(Date.now() / 86_400_000);
 
@@ -222,6 +222,7 @@ describe("front door", () => {
     expect(await rateKey("198.51.100.1")).not.toBe(await rateKey("198.51.100.2"));
     // RATE_TEST is RATE as wrangler.toml sets it (vitest.config.ts)
     const rl = (env as unknown as { RATE_TEST: RateLimit }).RATE_TEST;
+    await roomInMinute();
     for (let i = 0; i < 120; i++) expect(await rated(rl, `2001:db8:99:${(i % 65535).toString(16)}::1`)).toBe(true);
     expect(await rated(rl, "2001:db8:99:abcd::77")).toBe(false);
     expect(await rated(rl, "2001:db8:9a::1")).toBe(true);

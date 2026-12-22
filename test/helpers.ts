@@ -128,3 +128,12 @@ export function setMeta(box: string, k: string, v: number | string): Promise<voi
 
 /** Makes a box look `ms` old. */
 export const age = (box: string, ms: number) => setMeta(box, "created", Date.now() - ms);
+
+/**
+ * The tests' per-minute limits start again when the clock's minute does: a test that fills one
+ * waits for the next minute if this one is nearly over.
+ */
+export async function roomInMinute(): Promise<void> {
+  const left = 60_000 - (Date.now() % 60_000);
+  if (left < 10_000) await new Promise((r) => setTimeout(r, left + 50));
+}
