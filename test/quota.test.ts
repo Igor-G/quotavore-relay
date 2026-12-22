@@ -369,11 +369,14 @@ describe("budget", () => {
   it("slows a box's machines when the relay as a whole is being spent fast, though the box has used little", async () => {
     const h = await newBox();
     const a = await addMachine(h);
-    // everyone else has spent the new boxes' share twice as fast as it would last the day
+    // everyone else has spent the new boxes' share faster than it would last the day (at 85% of the
+    // pace that uses it all by midnight, so there's some left to draw however late it is)
     const f = Math.max((Date.now() % DAY) / DAY, 0.125);
+    const pace = Math.floor(LIMITS.budget.rw * LIMITS.poolNew.rw * f * 0.85);
+    let rw = 0;
     await inBudget(async (b) => {
       await b.totals();
-      const rw = Math.floor(LIMITS.budget.rw * LIMITS.poolNew.rw * f);
+      rw = Math.max(0, pace - b.t.pools.new.rw);
       b.t.pools.new = { ...b.t.pools.new, rw: b.t.pools.new.rw + rw };
       b.t.all = { ...b.t.all, rw: b.t.all.rw + rw };
     });
@@ -388,6 +391,11 @@ describe("budget", () => {
     await inBox(h.box, (b) => {
       b.meter.roll(b.meter.day + 1);
       expect(b.meter.load).toBe(0);
+    });
+    // give it back: the tests after this need some
+    await inBudget((b) => {
+      b.t.pools.new = { ...b.t.pools.new, rw: b.t.pools.new.rw - rw };
+      b.t.all = { ...b.t.all, rw: b.t.all.rw - rw };
     });
   });
 
