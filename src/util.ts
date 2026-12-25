@@ -107,7 +107,7 @@ export const LIMITS = {
   nameplateCallsPerDay: 600,
   /** new boxes per hour from everyone together, and boxes alive at once (both can be changed
    * with the BOXES_PER_HOUR and MAX_BOXES variables in wrangler.toml) */
-  boxesPerHourAll: 60,
+  boxesPerHourAll: 240,
   maxBoxes: 1500,
   /** proof of work for a new box: leading zero bits (POW_BITS in wrangler.toml) */
   powBits: 28,

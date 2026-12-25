@@ -65,7 +65,7 @@ simple = { limit = 60, period = 60 }
 [vars]
 # new boxes per hour from everyone together, and boxes alive at once (each box holds at most
 # 3 MiB, so MAX_BOXES x 3 MiB must fit the account's storage: 5 GB on the free plan)
-BOXES_PER_HOUR = "60"
+BOXES_PER_HOUR = "240"
 MAX_BOXES = "1500"
 # proof of work for a new box, in leading zero bits of SHA-256 (each bit doubles the work)
 POW_BITS = "28"
